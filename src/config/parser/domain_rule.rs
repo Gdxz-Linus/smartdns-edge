@@ -34,8 +34,16 @@ impl NomParser for DomainRule {
                     rule.nameserver = Some(v.to_string());
                 },
             ),
+            // `-d` 既可像旧配置那样单独写（表示开启），也可带 yes/no 值；
+            // 带值分支放前面，值解析失败时 `alt` 会回溯到 `parse_flag`，不会吞掉后续选项。
             map(
-                parse_flag(alt((tag_no_case("dualstack-ip-selection"), tag("d")))),
+                alt((
+                    parse_value(
+                        alt((tag_no_case("dualstack-ip-selection"), tag("d"))),
+                        NomParser::parse,
+                    ),
+                    parse_flag(alt((tag_no_case("dualstack-ip-selection"), tag("d")))),
+                )),
                 |v| {
                     rule.dualstack_ip_selection = Some(v);
                 },
@@ -224,6 +232,66 @@ mod tests {
                         v4: Some(["127.0.0.1".parse().unwrap()].into()),
                         v6: Some(["::1".parse().unwrap()].into())
                     }),
+                    ..Default::default()
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn test_domain_rule_dualstack_accepts_no() {
+        assert_eq!(
+            DomainRule::parse("-d no"),
+            Ok((
+                "",
+                DomainRule {
+                    dualstack_ip_selection: Some(false),
+                    ..Default::default()
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn test_domain_rule_dualstack_accepts_yes() {
+        assert_eq!(
+            DomainRule::parse("-d yes"),
+            Ok((
+                "",
+                DomainRule {
+                    dualstack_ip_selection: Some(true),
+                    ..Default::default()
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn test_domain_rule_dualstack_bare_defaults_to_true() {
+        assert_eq!(
+            DomainRule::parse("-d"),
+            Ok((
+                "",
+                DomainRule {
+                    dualstack_ip_selection: Some(true),
+                    ..Default::default()
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn test_domain_rule_dualstack_bare_does_not_consume_next_option() {
+        assert_eq!(
+            DomainRule::parse("-d -a 127.0.0.1"),
+            Ok((
+                "",
+                DomainRule {
+                    address: Some(AddressRuleValue::Addr {
+                        v4: Some(["127.0.0.1".parse().unwrap()].into()),
+                        v6: None
+                    }),
+                    dualstack_ip_selection: Some(true),
                     ..Default::default()
                 }
             ))

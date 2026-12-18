@@ -25,6 +25,7 @@ use crate::name_server::connection_provider::ConnectionProvider;
 use crate::proto::{
     NoRecords, ProtoError, ProtoErrorKind,
     op::ResponseCode,
+    runtime::{RuntimeProvider, Time},
     xfer::{DnsHandle, DnsRequest, DnsResponse, FirstAnswer, Protocol},
 };
 
@@ -164,7 +165,12 @@ impl<P: ConnectionProvider> NameServerState<P> {
     async fn send(self: Arc<Self>, request: DnsRequest) -> Result<DnsResponse, ProtoError> {
         let client = self.connected_mut_client().await?;
         let now = Instant::now();
-        let response = client.send(request).first_answer().await;
+        let response = <<P as ConnectionProvider>::RuntimeProvider as RuntimeProvider>::Timer::timeout(
+            self.options.timeout,
+            client.send(request).first_answer(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(ProtoError::from(ProtoErrorKind::Timeout)));
         let rtt = now.elapsed();
 
         match response {

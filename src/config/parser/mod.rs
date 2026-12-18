@@ -40,6 +40,8 @@ mod speed_mode;
 mod srv;
 mod svcb;
 
+pub use record_type::ForceQtypeSoaConfig;
+
 use super::*;
 
 pub(crate) trait NomParser: Sized {
@@ -152,7 +154,7 @@ pub enum ConfigItem {
     ForceAAAASOA(bool),
     ForceHTTPSSOA(bool),
     ForceNoCNAME(bool),
-    ForceQtypeSoa(RecordType),
+    ForceQtypeSoa(ForceQtypeSoaConfig),
     ForwardRule(ForwardRule),
     HostsFile(glob::Pattern),
     IgnoreIp(IpOrSet),

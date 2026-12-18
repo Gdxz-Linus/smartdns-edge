@@ -357,6 +357,8 @@ impl RuntimeConfig {
             loaded_files: Default::default(),
             rule_groups: Default::default(),
             rule_group_stack: Default::default(),
+            rule_group_begin_lines: Default::default(),
+            rule_group_defined_lines: Default::default(),
             dirs: Default::default(),
             fatal_errors: Vec::new(),
             // 默认强制重新取用名单：启动与手动重载都该拿到最新的。
@@ -632,7 +634,7 @@ impl RuntimeConfig {
     /// whether resolv local hostname to ip address
     #[inline]
     pub fn resolv_hostanme(&self) -> bool {
-        self.resolv_hostname.unwrap_or(self.hosts_file.is_some())
+        self.resolv_hostname.unwrap_or(true)
     }
 
     /// hosts file path
@@ -748,9 +750,19 @@ impl RuntimeConfig {
     }
 
     /// cache serve expired TTL
+    ///
+    /// 对齐上游 C 版：`src/dns_conf/dns_conf_group.c` 的 `_dns_conf_group_post` 会在
+    /// `serve_expired == 1 && serve_expired_ttl == 0` 时，把值替换为
+    /// `DNS_MAX_SERVE_EXPIRED_TIME`；该常量在 `src/include/smartdns/dns_conf.h` 中定义为
+    /// `(3600 * 24 * 365)`（一年 = 31,536,000 秒）。`serve-expired no` 时 0 仍保持为 0。
     #[inline]
     pub fn serve_expired_ttl(&self) -> u64 {
-        self.cache.serve_expired_ttl.unwrap_or(86400)
+        let ttl = self.cache.serve_expired_ttl.unwrap_or(86400);
+        if ttl == 0 && self.serve_expired() {
+            3600 * 24 * 365
+        } else {
+            ttl
+        }
     }
 
     /// reply TTL value to use when replying with expired data
@@ -1168,6 +1180,23 @@ impl RuntimeConfig {
         }
     }
 
+    /// 🔐 配置矛盾：某个上游写了 `-whitelist-ip`，但全局一个 `whitelist-ip` 网段都没配。
+    /// 这时该上游返回的所有 IP 都会被丢弃（白名单为空 = 全部不通过）。
+    /// 只告警、不改行为；启动与热重载都会调用。
+    pub fn log_ip_filter_conflicts(&self) {
+        if !self.whitelist_ip().is_empty() {
+            return;
+        }
+        for server in self.servers() {
+            if server.whitelist_ip {
+                crate::log::warn!(
+                    "upstream {} has `-whitelist-ip` but no `whitelist-ip` range is configured: every IP returned by this upstream will be discarded",
+                    server.server
+                );
+            }
+        }
+    }
+
     pub fn rule_group(&self, name: &str) -> &RuleGroup {
         self.rule_groups.get(name).unwrap_or(RuleGroup::empty())
     }
@@ -1471,6 +1500,27 @@ impl std::ops::Deref for RuntimeConfig {
     }
 }
 
+/// 编号 20：规则组重复定义时的英文错误文案。
+///
+/// 文案集中在这一处，行号片段按可选项拼装，便于日后接入多语言词条。
+fn rule_group_redefinition_error(
+    name: &str,
+    first_line: Option<usize>,
+    repeated_line: Option<usize>,
+) -> String {
+    let first = match first_line {
+        Some(line) => format!(" (line {line})"),
+        None => String::new(),
+    };
+    let repeated = match repeated_line {
+        Some(line) => format!(" at line {line}"),
+        None => String::new(),
+    };
+    format!(
+        "rule group \"{name}\" is already defined{first}; defining it again{repeated} is not allowed; write a single group-begin ... group-end block per group, or use conf-file <file> -g {name} to attach files to an existing group"
+    )
+}
+
 pub struct RuntimeConfigBuilder {
     conf_dir: Option<PathBuf>,
     conf_file: Option<PathBuf>,
@@ -1478,6 +1528,11 @@ pub struct RuntimeConfigBuilder {
     config: Config,
     rule_groups: HashMap<String, RuleGroup>,
     rule_group_stack: Vec<(String, RuleGroup)>,
+    /// 与 `rule_group_stack` 一一对应的 `group-begin` 行号；`conf-file -g` 与懒加载的
+    /// default 帧没有 `group-begin`，对应 `None`。
+    rule_group_begin_lines: Vec<Option<usize>>,
+    /// 第一次由 `group-begin ... group-end` 成功定义的组及其起始 `group-begin` 行号。
+    rule_group_defined_lines: HashMap<String, Option<usize>>,
     loaded_files: HashSet<PathBuf>,
     dirs: HashSet<PathBuf>,
     /// 🔐 问题 38（真机测试补漏）：加载期间发现的**致命配置错误**。
@@ -1586,6 +1641,7 @@ impl RuntimeConfigBuilder {
                 );
                 self.rule_groups.entry(name).or_default().merge(group);
             }
+            self.rule_group_begin_lines.clear();
         }
 
         if let Some(resolv_file) = &cfg.resolv_file {
@@ -1599,6 +1655,26 @@ impl RuntimeConfigBuilder {
 
         if cfg.binds.is_empty() {
             cfg.binds.push(UdpBindAddrConfig::default().into())
+        }
+
+        // 编号 22：`ip-set` 在解析阶段只登记来源，等全部配置读完（包括可能写在
+        // `ip-set` 之后的 `proxy-server`）再统一下载/读取。必须放在下面
+        // `make_ip_set` 之前、且早于 `proxy_servers` 的 swap，否则消费方看不到集合
+        // 或下载时拿不到代理表。
+        for (set_name, providers) in &cfg.ip_set_providers {
+            for p in providers {
+                match p.get_ip_set_cached(&cfg.proxy_servers, self.force_set_refresh) {
+                    Ok(net) => {
+                        let ips = cfg.ip_sets.entry(set_name.clone()).or_default();
+                        let len = ips.len();
+                        ips.extend(net);
+                        log::info!("IpSet load {} records into {}", ips.len() - len, set_name);
+                    }
+                    Err(err) => {
+                        log::error!("IpSet load failed {} {}", p.name(), err);
+                    }
+                }
+            }
         }
 
         fn get_ip_set<'a>(ip: &'a IpOrSet, cfg: &'a Config) -> &'a [IpNet] {
@@ -2079,7 +2155,7 @@ impl RuntimeConfigBuilder {
     /// * `none` = 不继承；`parent` = 继承外层组；`default` = 继承 `default` 组；别的字符串 = 组名；
     /// * **不写这个选项时，嵌套组默认继承外层组**（C 版如此）。这条会打一行提示：
     ///   它改变的是"嵌套组以前是空白组"这个既有行为，不能悄悄改。
-    fn group_begin(&mut self, group: &crate::config::GroupBegin) {
+    fn group_begin(&mut self, group: &crate::config::GroupBegin, lineno: Option<usize>) {
         let inherit = match group.inherit.as_deref() {
             Some(v) => Some(v.to_string()),
             None => {
@@ -2137,6 +2213,7 @@ impl RuntimeConfigBuilder {
         }
 
         self.rule_group_stack.push((group.name.clone(), rules));
+        self.rule_group_begin_lines.push(lineno);
     }
 
     /// 当前是否处于**显式写的** `group-begin ... group-end` 块内。
@@ -2260,6 +2337,7 @@ impl RuntimeConfigBuilder {
             None => {
                 self.rule_group_stack
                     .push((DEFAULT_GROUP.to_string(), RuleGroup::default()));
+                self.rule_group_begin_lines.push(None);
                 &mut self.rule_group_stack.last_mut().unwrap().1
             }
         };
@@ -2328,7 +2406,19 @@ impl RuntimeConfigBuilder {
                     }
                 }
                 HttpsRecord(v) => rule_group.https_records.push(v),
-                Server(server) => self.nameservers.push(server),
+                Server(server) => {
+                    if server.blacklist_ip && server.whitelist_ip {
+                        let detail = format!(
+                            "{}: -blacklist-ip and -whitelist-ip cannot be used together; remove one of them",
+                            server.server
+                        );
+                        self.fatal_errors.push(match lineno {
+                            Some(no) => format!("configuration file line {no}: {detail}"),
+                            None => detail,
+                        });
+                    }
+                    self.nameservers.push(server);
+                }
                 ResponseMode(mode) => {
                     route!(mode; rule_group.params.response_mode, self.response_mode)
                 }
@@ -2402,7 +2492,10 @@ impl RuntimeConfigBuilder {
                 ServeExpiredPrefetchTime(v) => self.cache.serve_expired_prefetch_time = Some(v),
                 CacheSize(v) => self.cache.size = Some(v),
                 ForceQtypeSoa(v) => {
-                    self.force_qtype_soa.insert(v);
+                    if v.clear {
+                        self.force_qtype_soa.clear();
+                    }
+                    self.force_qtype_soa.extend(v.qtypes);
                 }
                 DualstackIpSelectionThreshold(v) => {
                     route!(v; rule_group.params.dualstack_ip_selection_threshold, self.dualstack_ip_selection_threshold)
@@ -2445,6 +2538,16 @@ impl RuntimeConfigBuilder {
                 BlacklistIp(v) => self.blacklist_ip.push(v),
                 // 🔐 Q12：一段 IP + 一串开关，落到与顶层指令**同一批表**里
                 IpRules(rules) => {
+                    if rules.blacklist && rules.whitelist {
+                        let detail = format!(
+                            "{:?}: -blacklist-ip and -whitelist-ip cannot be used together; remove one of them",
+                            rules.key
+                        );
+                        self.fatal_errors.push(match lineno {
+                            Some(no) => format!("configuration file line {no}: {detail}"),
+                            None => detail,
+                        });
+                    }
                     if rules.blacklist {
                         self.blacklist_ip.push(rules.key.clone());
                     }
@@ -2497,6 +2600,7 @@ impl RuntimeConfigBuilder {
                         if let Some(group) = v.group.as_ref() {
                             self.rule_group_stack
                                 .push((group.clone(), RuleGroup::default()));
+                            self.rule_group_begin_lines.push(None);
                         }
 
                         if let Err(err) = self.load_conf_file(file.clone()) {
@@ -2509,6 +2613,7 @@ impl RuntimeConfigBuilder {
                         if v.group.is_some()
                             && let Some((name, rule_group)) = self.rule_group_stack.pop()
                         {
+                            self.rule_group_begin_lines.pop();
                             self.rule_groups.entry(name).or_default().merge(rule_group);
                         }
 
@@ -2569,34 +2674,39 @@ impl RuntimeConfigBuilder {
                     }
                 }
                 IpSetProvider(p) => {
-                    // 🔐 与 `domain-set` 同款：相对路径按"当前配置文件所在目录"解析；
-                    // 来源记录进 `ip_set_providers`（定时刷新按 `-interval` 判断周期），
-                    // 内容在这里展开进 `ip_sets` —— 规则树构建时就要用到，不能等到运行时。
+                    // 与 `domain-set` 同款：相对路径按"当前配置文件所在目录"解析。
+                    // 这里只登记来源（定时刷新按 `-interval` 判断周期），实际下载/读取
+                    // 推迟到 `build()` 收尾阶段，写在后面的 `proxy-server` 也能生效。
                     let p = p.with_resolved_file(|path| self.resolve_filepath(path));
                     self.ip_set_providers
                         .entry(p.name().to_string())
                         .or_default()
-                        .push(p.clone());
-
-                    match p.get_ip_set_cached(&self.proxy_servers, self.force_set_refresh) {
-                        Ok(net) => {
-                            let ips = self.ip_sets.entry(p.name().to_string()).or_default();
-                            let len = ips.len();
-                            ips.extend(net);
-                            log::info!("IpSet load {} records into {}", ips.len() - len, p.name());
-                        }
-                        Err(err) => {
-                            log::error!("IpSet load failed {} {}", p.name(), err);
-                        }
-                    }
+                        .push(p);
                 }
                 MdnsLookup(enable) => self.mdns_lookup = Some(enable),
                 IpAlias(alias) => self.ip_alias.push(alias),
-                GroupBegin(v) => self.group_begin(&v),
+                GroupBegin(v) => self.group_begin(&v, lineno),
                 GroupEnd => {
                     if let Some((name, rule_group)) = self.rule_group_stack.pop() {
-                        let group = self.rule_groups.entry(name).or_default();
-                        group.merge(rule_group);
+                        let begin_line = self.rule_group_begin_lines.pop().flatten();
+                        // 编号 20：同一个规则组只能有一个 `group-begin ... group-end` 块；
+                        // `default` 是顶层配置的别名，允许重复书写；`conf-file -g` 挂组与
+                        // 未闭合组的 drain 合并不走这里，保持原行为。
+                        if name != DEFAULT_GROUP && self.rule_groups.contains_key(&name) {
+                            let first_line =
+                                self.rule_group_defined_lines.get(&name).copied().flatten();
+                            self.fatal_errors
+                                .push(rule_group_redefinition_error(&name, first_line, begin_line));
+                        } else {
+                            let is_new = !self.rule_groups.contains_key(&name);
+                            self.rule_groups
+                                .entry(name.clone())
+                                .or_default()
+                                .merge(rule_group);
+                            if is_new && name != DEFAULT_GROUP {
+                                self.rule_group_defined_lines.insert(name, begin_line);
+                            }
+                        }
                     }
                 }
                 ClientRule(mut client_rule) => {
@@ -2650,7 +2760,7 @@ impl RuntimeConfigBuilder {
         }
     }
 
-    /// 🔐 P2：把 bind-tls / bind-https / bind-h3 的 `-ssl-certificate` / `-ssl-certificate-key`
+    /// 🔐 P2：把 bind-tls / bind-https / bind-h3 / bind-quic 的 `-ssl-certificate` / `-ssl-certificate-key`
     /// 相对路径锚定到「配置文件所在目录」（与 `bind-cert-file` 走的是同一套 `resolve_filepath`）。
     ///
     /// 原实现把这串路径原样存下来，运行时按**进程当前工作目录**解析：以服务方式启动时
@@ -2661,6 +2771,7 @@ impl RuntimeConfigBuilder {
             BindAddrConfig::Tls(cfg) => &mut cfg.ssl_config,
             BindAddrConfig::Https(cfg) => &mut cfg.ssl_config,
             BindAddrConfig::H3(cfg) => &mut cfg.ssl_config,
+            BindAddrConfig::Quic(cfg) => &mut cfg.ssl_config,
             _ => return bind,
         };
 
@@ -3147,6 +3258,36 @@ mod tests {
         );
     }
 
+    /// 编号 18：`serve-expired yes` 且 `serve-expired-ttl 0` 时，对齐 C 版按一年处理。
+    #[test]
+    fn serve_expired_ttl_zero_becomes_one_year_when_enabled() {
+        let cfg = RuntimeConfig::builder()
+            .with("serve-expired yes")
+            .with("serve-expired-ttl 0")
+            .build()
+            .unwrap();
+        assert_eq!(
+            cfg.serve_expired_ttl(),
+            3600 * 24 * 365,
+            "serve-expired 开启时，serve-expired-ttl 0 必须替换为一年（对齐 C 版 DNS_MAX_SERVE_EXPIRED_TIME）"
+        );
+    }
+
+    /// 编号 18：`serve-expired no` 时 0 仍表示 0，不能被误改成一年。
+    #[test]
+    fn serve_expired_ttl_zero_stays_zero_when_disabled() {
+        let cfg = RuntimeConfig::builder()
+            .with("serve-expired no")
+            .with("serve-expired-ttl 0")
+            .build()
+            .unwrap();
+        assert_eq!(
+            cfg.serve_expired_ttl(),
+            0,
+            "serve-expired 关闭时，serve-expired-ttl 0 必须保持为 0"
+        );
+    }
+
     /// 🔐 候选 D（用户定调「保持既有」）：`rr-ttl-min/max` **回落** `rr-ttl`。
     ///
     /// 上游 C 版三者**完全独立**，本仓库则是"没写 min/max 就用 rr-ttl"。
@@ -3550,6 +3691,142 @@ mod tests {
         assert!(!cfg.has_rule_group("nosuchgroup"));
     }
 
+    /// 编号 20：同一个规则组写两个 `group-begin ... group-end` 块必须是致命配置错误，
+    /// 错误信息同时指出组名与两处 `group-begin` 行号。
+    #[test]
+    fn duplicate_group_definition_is_fatal_error() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-duplicate-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                "group-begin office\n",
+                "address /a.example/1.2.3.4\n",
+                "group-end\n",
+                "group-begin office\n",
+                "address /b.example/1.2.3.5\n",
+                "group-end\n",
+            ),
+        )
+        .unwrap();
+
+        let err = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .err()
+            .expect("重复定义应导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("office"), "错误信息必须包含重复的组名: {msg}");
+        assert!(msg.contains("line 1"), "错误信息应指出首次定义行号: {msg}");
+        assert!(msg.contains("line 4"), "错误信息应指出重复出现行号: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 20：拿不到行号（逐条 `with()` 构造）时也必须报错，不能因为缺行号而放行。
+    #[test]
+    fn duplicate_group_definition_without_line_numbers_is_still_fatal() {
+        let err = RuntimeConfig::builder()
+            .with("group-begin office")
+            .with("group-end")
+            .with("group-begin office")
+            .with("group-end")
+            .build()
+            .err()
+            .expect("重复定义应导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("office"), "错误信息必须包含重复的组名: {msg}");
+        assert!(
+            msg.contains("already defined") && msg.contains("defining it again"),
+            "无行号时仍须给出完整的重复定义说明: {msg}"
+        );
+    }
+
+    /// 编号 20：`group-begin default` 是顶层配置的合法写法，不得被判为重复定义。
+    #[test]
+    fn group_begin_default_written_once_is_allowed() {
+        let cfg = RuntimeConfig::builder()
+            .with("group-begin default")
+            .with("force-no-CNAME yes")
+            .with("group-end")
+            .build()
+            .unwrap();
+        assert!(cfg.force_no_cname_in_group(DEFAULT_GROUP));
+    }
+
+    /// 编号 20：`default` 组即使已经存在，再次 `group-begin default` 也不报重复定义错误。
+    #[test]
+    fn repeated_group_begin_default_is_not_reported_as_duplicate() {
+        let cfg = RuntimeConfig::builder()
+            .with("group-begin default")
+            .with("force-no-CNAME yes")
+            .with("group-end")
+            .with("group-begin default")
+            .with("force-AAAA-SOA yes")
+            .with("group-end")
+            .build()
+            .unwrap();
+        assert!(cfg.force_no_cname_in_group(DEFAULT_GROUP));
+        assert!(cfg.force_aaaa_soa_in_group(DEFAULT_GROUP));
+    }
+
+    /// 编号 20：多个 `conf-file ... -g` 挂到同一组是合法用法，不能触发重复组错误。
+    #[test]
+    fn conf_file_group_attach_merges_without_duplicate_error() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-conf-file-group-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(dir.join("a.conf"), "address /a.example/1.2.3.4\n").unwrap();
+        std::fs::write(dir.join("b.conf"), "address /b.example/1.2.3.5\n").unwrap();
+        std::fs::write(
+            &conf,
+            "conf-file a.conf -g office\nconf-file b.conf -g office\n",
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .unwrap();
+        assert_eq!(
+            cfg.rule_group("office").address_rules.len(),
+            2,
+            "两个 conf-file 的规则都应归入 office 组"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 20：`conf-file -g` 已经建立组后再用 `group-begin` 定义同名组仍算重复定义。
+    #[test]
+    fn group_begin_after_conf_file_group_attach_is_duplicate() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-conf-file-then-group-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(dir.join("a.conf"), "address /a.example/1.2.3.4\n").unwrap();
+        std::fs::write(
+            &conf,
+            "conf-file a.conf -g office\ngroup-begin office\ngroup-end\n",
+        )
+        .unwrap();
+
+        let err = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .err()
+            .expect("重复定义应导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("office"), "错误信息必须包含重复的组名: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 🔐 编号 34：`bind-cert-file` 写相对路径、且文件此刻不存在（自签证书启动时才生成）
     /// 时，读取侧必须锚定到配置目录，不能原样返回相对路径。
     #[test]
@@ -3728,6 +4005,63 @@ mod tests {
         assert_eq!(
             ssl.certificate_key.as_deref(),
             Some(dir.join("key.pem").as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 21：bind-quic 的证书相对路径也必须按配置文件所在目录锚定。
+    #[test]
+    fn bind_quic_cert_relative_path_is_anchored_to_config_dir() {
+        let dir = std::env::temp_dir().join(format!("smartdns-quic-cert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            "bind-quic :853 -ssl-certificate ./c.pem -ssl-certificate-key ./k.pem\n",
+        )
+        .unwrap();
+        // `resolve_filepath` 只有在配置目录下真实找到文件时才会返回绝对路径；
+        // 这里与 bind-https 的用例一样放两个占位文件（只解析配置，不启动监听）。
+        std::fs::write(dir.join("c.pem"), "x").unwrap();
+        std::fs::write(dir.join("k.pem"), "x").unwrap();
+
+        let cfg = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .unwrap();
+        let quic = cfg
+            .binds()
+            .iter()
+            .find_map(|bind| match bind {
+                BindAddrConfig::Quic(quic) => Some(&quic.ssl_config),
+                _ => None,
+            })
+            .expect("应该有 bind-quic 配置");
+
+        let certificate = quic
+            .certificate
+            .as_deref()
+            .expect("bind-quic 应解析出 certificate");
+        let certificate_key = quic
+            .certificate_key
+            .as_deref()
+            .expect("bind-quic 应解析出 certificate_key");
+        assert!(
+            certificate.is_absolute(),
+            "bind-quic 证书相对路径应变成绝对路径，实际是 {certificate:?}"
+        );
+        assert!(
+            certificate_key.is_absolute(),
+            "bind-quic 私钥相对路径应变成绝对路径，实际是 {certificate_key:?}"
+        );
+        assert!(
+            certificate.starts_with(&dir) && certificate.ends_with("c.pem"),
+            "证书路径应按配置目录解析，实际是 {certificate:?}"
+        );
+        assert!(
+            certificate_key.starts_with(&dir) && certificate_key.ends_with("k.pem"),
+            "私钥路径应按配置目录解析，实际是 {certificate_key:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4401,6 +4735,77 @@ mod tests {
     }
 
     #[test]
+    fn force_qtype_soa_space_and_comma_lists_apply_all_types() {
+        let space = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65 28")
+            .build()
+            .unwrap();
+        assert_eq!(space.force_qtype_soa().len(), 2);
+        assert!(space.force_qtype_soa().contains(&RecordType::from(65)));
+        assert!(space.force_qtype_soa().contains(&RecordType::from(28)));
+
+        let comma = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65,28")
+            .build()
+            .unwrap();
+        assert_eq!(comma.force_qtype_soa().len(), 2);
+        assert!(comma.force_qtype_soa().contains(&RecordType::from(65)));
+        assert!(comma.force_qtype_soa().contains(&RecordType::from(28)));
+    }
+
+    #[test]
+    fn force_qtype_soa_range_expands_inclusively() {
+        let cfg = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65-70")
+            .build()
+            .unwrap();
+        assert_eq!(cfg.force_qtype_soa().len(), 6);
+        for code in 65u16..=70 {
+            assert!(
+                cfg.force_qtype_soa().contains(&RecordType::from(code)),
+                "区间 65-70 应包含类型号 {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn force_qtype_soa_dash_clears_existing_types() {
+        let cfg = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65 28")
+            .with("force-qtype-SOA -")
+            .build()
+            .unwrap();
+        assert!(
+            cfg.force_qtype_soa().is_empty(),
+            "单独一个 - 应清空之前配置的全部类型"
+        );
+    }
+
+    #[test]
+    fn force_qtype_soa_dash_prefix_clears_then_adds() {
+        let cfg = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65 28")
+            .with("force-qtype-SOA - 70")
+            .build()
+            .unwrap();
+        assert_eq!(cfg.force_qtype_soa().len(), 1);
+        assert!(cfg.force_qtype_soa().contains(&RecordType::from(70)));
+        assert!(!cfg.force_qtype_soa().contains(&RecordType::from(65)));
+    }
+
+    #[test]
+    fn force_qtype_soa_reversed_range_is_not_applied() {
+        let cfg = RuntimeConfig::builder()
+            .with("force-qtype-SOA 65")
+            .with("force-qtype-SOA 70-65")
+            .build()
+            .unwrap();
+        assert_eq!(cfg.force_qtype_soa().len(), 1);
+        assert!(cfg.force_qtype_soa().contains(&RecordType::from(65)));
+        assert!(!cfg.force_qtype_soa().contains(&RecordType::from(70)));
+    }
+
+    #[test]
     fn test_parse_config_log_file_mode() {
         let mut cfg = RuntimeConfig::builder();
 
@@ -4577,6 +4982,88 @@ mod tests {
         assert_eq!(cfg.ip_sets["cf-ipv4"], v4);
         assert_eq!(cfg.ip_sets["cf-ipv6"], v6);
         assert_eq!(*cfg.whitelist_ip, all);
+    }
+
+    /// 编号 22：解析到 ip-set 时只登记来源，等 build() 收尾阶段才真正读取/下载；
+    /// 这样写在 ip-set 后面的 proxy-server 也能在下载时被用上。
+    #[test]
+    fn ip_set_load_is_deferred_until_build() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-ipset-deferred-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("list.txt");
+
+        let builder = RuntimeConfig::builder().with(&format!(
+            "ip-set -name deferred -file \"{}\"",
+            list.display()
+        ));
+        assert!(
+            !builder.ip_sets.contains_key("deferred"),
+            "解析 ip-set 时不应立即读取所述文件"
+        );
+        assert_eq!(
+            builder.ip_set_providers.get("deferred").map(Vec::len),
+            Some(1),
+            "ip-set 来源应登记到 ip_set_providers"
+        );
+
+        // 文件在配置解析之后才出现：旧实现解析时读取会失败且不会在 build() 重试；
+        // 修复后 build() 才读取，因此必须成功展开。
+        std::fs::write(&list, "1.2.3.4/32\n5.6.7.8/32\n").unwrap();
+        let cfg = builder.build().unwrap();
+        let expected: Vec<IpNet> =
+            vec!["1.2.3.4/32".parse().unwrap(), "5.6.7.8/32".parse().unwrap()];
+        assert_eq!(
+            cfg.ip_sets.get("deferred"),
+            Some(&expected),
+            "build() 收尾阶段必须把本地 ip-set 文件展开进 ip_sets"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 22：ip-set 写在 proxy-server 之前时仍保留代理名；build() 阶段在代理表
+    /// 收集完成后才调用 get_ip_set_cached（这里通过结构断言，不依赖外网）。
+    #[test]
+    fn ip_set_before_proxy_server_keeps_proxy_for_build_stage() {
+        let builder = RuntimeConfig::builder()
+            .with("ip-set -name s1 -url https://127.0.0.1:1/list.txt -proxy myproxy");
+        assert!(
+            builder.proxy_servers.is_empty(),
+            "proxy-server 尚未解析时代理表应为空"
+        );
+        assert!(
+            builder.ip_sets.is_empty(),
+            "解析到 ip-set 时还不应下载并写入 ip_sets"
+        );
+        let provider = builder
+            .ip_set_providers
+            .get("s1")
+            .and_then(|providers| providers.first())
+            .expect("ip-set 来源应已登记");
+        match provider {
+            crate::config::IpSetProvider::Http(http) => {
+                assert_eq!(http.proxy.as_deref(), Some("myproxy"));
+            }
+            other => panic!("预期是 Http 来源，实际是 {other:?}"),
+        }
+
+        let builder = builder.with("proxy-server socks5://127.0.0.1:1 -name myproxy");
+        assert!(
+            builder.proxy_servers.contains_key("myproxy"),
+            "后写的 proxy-server 应进入代理表"
+        );
+        let cfg = builder.build().unwrap();
+        assert!(
+            cfg.proxies().contains_key("myproxy"),
+            "build() 阶段下载应能拿到后写的代理"
+        );
+        match &cfg.ip_set_providers["s1"][0] {
+            crate::config::IpSetProvider::Http(http) => {
+                assert_eq!(http.proxy.as_deref(), Some("myproxy"));
+            }
+            other => panic!("预期是 Http 来源，实际是 {other:?}"),
+        }
     }
 
     #[test]
@@ -6792,5 +7279,62 @@ mod rule_group_scope_tests {
             "Windows drive-letter paths must not be anchored"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 15：未配置 resolv-hostname 时默认开启，与配置文档一致。
+    #[test]
+    fn test_resolv_hostname_enabled_by_default() {
+        let cfg = RuntimeConfig::default();
+        assert!(
+            cfg.resolv_hostanme(),
+            "未配置 resolv-hostname 时必须默认开启"
+        );
+    }
+
+    /// 编号 15：显式关闭 resolv-hostname 时仍须生效，不能被默认值覆盖。
+    #[test]
+    fn test_resolv_hostname_explicit_disable() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.inner.resolv_hostname = Some(false);
+        assert!(
+            !cfg.resolv_hostanme(),
+            "显式配置 resolv-hostname no 时必须关闭"
+        );
+    }
+
+    #[test]
+    fn conflicting_server_ip_filter_flags_are_rejected() {
+        let err = RuntimeConfig::builder()
+            .with("server 1.1.1.1 -blacklist-ip -whitelist-ip")
+            .build()
+            .err()
+            .expect("conflicting server IP filter flags must be rejected");
+        assert!(
+            err.to_string().contains("cannot be used together"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn conflicting_ip_rules_filter_flags_are_rejected() {
+        let err = RuntimeConfig::builder()
+            .with("ip-rules 1.2.3.0/24 -blacklist-ip -whitelist-ip")
+            .build()
+            .err()
+            .expect("conflicting ip-rules IP filter flags must be rejected");
+        assert!(
+            err.to_string().contains("cannot be used together"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn server_with_whitelist_ip_alone_builds() {
+        let cfg = RuntimeConfig::builder()
+            .with("server 1.1.1.1 -whitelist-ip")
+            .build()
+            .unwrap();
+        assert_eq!(cfg.servers().len(), 1);
+        assert!(cfg.servers()[0].whitelist_ip);
     }
 }

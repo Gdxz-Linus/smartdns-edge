@@ -21,6 +21,9 @@ use tracing::debug;
 use crate::h2::HttpsError;
 use crate::http::Version;
 
+/// DNS 报文长度字段为 16 位，请求体上限固定为 65535 字节。
+const MAX_DNS_MESSAGE: usize = 65535;
+
 /// Given an HTTP request, return a future that will result in the next sequence of bytes.
 ///
 /// To allow downstream clients to do something interesting with the lifetime of the bytes, this doesn't
@@ -69,16 +72,29 @@ pub(crate) async fn message_from_post<R>(
 where
     R: Stream<Item = Result<Bytes, h2::Error>> + 'static + Send + Debug + Unpin,
 {
-    let mut bytes = BytesMut::with_capacity(length.unwrap_or(0).clamp(512, 4_096));
-    // 🔐 R-P3-8：请求体上限。原实现把所有帧无界拼接，长度只在收完后比对——
+    // 🔐 R-P3-8 / 编号 150：请求体上限。原实现把所有帧无界拼接，长度只在收完后比对——
     // 声明 100MB 就先收 100MB 才报错，客户端 POST 巨 body 即可耗尽内存。
-    // 有声明时上限 = 声明值（中途超出即报错）；未声明时钳 64KB（DNS 报文上限）。
-    let max_len = length.unwrap_or(64 * 1024).max(1);
+    // 上限不得超过 DNS 报文协议上限；客户端声明值超过上限时立刻拒绝，不读取请求体。
+    let max_len = match length {
+        Some(length) if length > MAX_DNS_MESSAGE => {
+            return Err(format!(
+                "the request body declares {length} bytes, which exceeds the DNS message limit of {MAX_DNS_MESSAGE} bytes"
+            )
+            .into());
+        }
+        Some(length) => length.max(1),
+        None => MAX_DNS_MESSAGE,
+    };
+
+    let mut bytes = BytesMut::with_capacity(length.unwrap_or(0).clamp(512, 4_096));
 
     loop {
         match request_stream.next().await {
             Some(Ok(mut frame)) => {
-                if bytes.len() + frame.len() > max_len {
+                let Some(new_len) = bytes.len().checked_add(frame.len()) else {
+                    return Err("request body length overflow".into());
+                };
+                if new_len > max_len {
                     return Err("request body exceeds limit".into());
                 }
                 bytes.extend_from_slice(&frame.split_off(0));
@@ -109,6 +125,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
     use alloc::vec::Vec;
     use core::pin::Pin;
     use core::task::{Context, Poll};
@@ -158,5 +175,18 @@ mod tests {
 
         let msg_from_post = Message::from_vec(bytes.as_ref()).expect("bytes failed");
         assert_eq!(message, msg_from_post);
+    }
+
+    #[test]
+    fn rejects_oversized_declared_body_before_reading() {
+        subscribe();
+        let declared_len = 100 * 1024 * 1024;
+        let stream = TestBytesStream(vec![Ok(Bytes::from_static(b"short"))]);
+
+        let err = block_on(message_from_post(stream, Some(declared_len)))
+            .expect_err("oversized declared body should be rejected");
+        let message = err.to_string();
+        assert!(message.contains("DNS message limit"), "{message}");
+        assert!(message.contains(&declared_len.to_string()), "{message}");
     }
 }

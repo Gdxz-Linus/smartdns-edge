@@ -117,11 +117,6 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
                 .unwrap_or(DNSClass::IN),
         };
 
-        // skip nameserver rule
-        if ctx.server_opts.no_rule_nameserver() {
-            return client.lookup(name.clone(), lookup_options).await;
-        }
-
         let group_name = ctx.server_group_name().to_string();
 
         let name_server = {
@@ -1048,7 +1043,7 @@ async fn dynamic_tier_ping(
                     // 3. 动态降级：如果有包丢了，评估全局理论最高期望值是否需要下调
                     let new_target = states
                         .iter()
-                        .map(|s| PINGS_PER_IP - s.failures)
+                        .map(|s| PINGS_PER_IP.saturating_sub(s.failures))
                         .max()
                         .unwrap_or(0);
 
@@ -1143,9 +1138,9 @@ async fn per_nameserver_lookup_ip(
     }
 
     let ip_filter = |ip: &IpAddr| {
-        // whitelist
-        if whitelist_on && whitelist_ip.contains(ip) {
-            return true;
+        // 白名单打开：只接受名单内的，名单外一律丢弃
+        if whitelist_on {
+            return whitelist_ip.contains(ip);
         }
 
         if blacklist_on && blacklist_ip.contains(ip) {

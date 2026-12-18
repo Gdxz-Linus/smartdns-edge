@@ -101,6 +101,7 @@ impl App {
         );
         // 🔐 P2-5：配置矛盾（同组 dns64 + force-AAAA-SOA）在加载期说破，改完配置告警自然消失。
         self.cfg.read().await.log_dns64_conflicts();
+        self.cfg.read().await.log_ip_filter_conflicts();
         self.update_middleware_handler().await;
         self.update_listeners().await;
         *self.loaded_at.write().await = Instant::now();
@@ -621,6 +622,7 @@ pub fn serve(cfg: Arc<RuntimeConfig>) {
 
         // 🔐 P2-5：配置矛盾（同组 dns64 + force-AAAA-SOA）在启动期说破。
         cfg.log_dns64_conflicts();
+        cfg.log_ip_filter_conflicts();
 
         // 🔐 P0-5：初始化连接数上限（未配置则按物理内存自动推算，家庭/企业自适应）
         crate::server::limit::init(cfg.max_connections(), cfg.max_connections_per_ip());

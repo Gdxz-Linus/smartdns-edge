@@ -35,6 +35,6 @@ pub struct LogConfig {
 
 impl LogConfig {
     pub fn console(&self) -> bool {
-        self.console.unwrap_or(true)
+        self.console.unwrap_or(false)
     }
 }

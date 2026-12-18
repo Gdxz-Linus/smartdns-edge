@@ -180,11 +180,8 @@ impl DnsCacheMiddleware {
     /// 返回 `true` 表示这次是**从"没有任务"变成"有任务"**（即运行期刚把持久化打开），
     /// 调用方可以据此顺带把磁盘上已有的缓存读回来。
     fn sync_persist_task(cfg: &Arc<RuntimeConfig>, cache: &Arc<DnsCache>) -> bool {
-        let want: Option<(PathBuf, u64)> = if cfg.cache_persist() {
-            Some((cfg.cache_file(), cfg.cache_checkpoint_time()))
-        } else {
-            None
-        };
+        let periodic_disabled_by_zero = cfg.cache_persist() && cfg.cache_checkpoint_time() == 0;
+        let want: Option<(PathBuf, u64)> = persist_want(cfg);
 
         let mut slot = cache.persist_task.lock().unwrap_or_else(|e| e.into_inner());
         let current: Option<(PathBuf, u64)> =
@@ -196,14 +193,27 @@ impl DnsCacheMiddleware {
         );
 
         match action {
-            PersistAction::Keep => false,
+            PersistAction::Keep => {
+                if periodic_disabled_by_zero && current.is_none() {
+                    log::info!(
+                        "cache persistence: periodic flushing is disabled because cache-checkpoint-time is 0 (cache-persist remains enabled; the cache is still saved on exit)"
+                    );
+                }
+                false
+            }
             PersistAction::Stop => {
                 if let Some(old) = slot.take() {
                     old.cancel.cancel();
                 }
-                log::info!(
-                    "cache persistence: disabled by the new configuration; the periodic flush task has stopped (the in-memory cache no longer writes to disk)"
-                );
+                if periodic_disabled_by_zero {
+                    log::info!(
+                        "cache persistence: periodic flushing is disabled because cache-checkpoint-time is 0 (cache-persist remains enabled; the cache is still saved on exit)"
+                    );
+                } else {
+                    log::info!(
+                        "cache persistence: disabled by the new configuration; the periodic flush task has stopped (the in-memory cache no longer writes to disk)"
+                    );
+                }
                 false
             }
             PersistAction::Restart {
@@ -776,10 +786,27 @@ struct PersistTask {
 enum PersistAction {
     /// 现状已经符合配置，什么都不用做
     Keep,
-    /// 配置里关掉了持久化 → 停掉任务
+    /// 配置不再需要周期任务（`cache-persist` 关闭或 `cache-checkpoint-time` 为 0）→ 停掉任务
     Stop,
     /// 没任务 → 建一个；路径或节拍变了 → 停掉重建
     Restart { file: PathBuf, checkpoint_secs: u64 },
+}
+
+/// 🔐 A8：按新配置计算周期落盘任务的目标形态。
+///
+/// `cache-checkpoint-time` 为 0 表示禁用周期持久化，因此即使 `cache-persist yes`
+/// 也不创建周期任务（退出时仍由 `cache-persist` 决定是否落盘）。
+fn persist_want(cfg: &RuntimeConfig) -> Option<(PathBuf, u64)> {
+    if !cfg.cache_persist() {
+        return None;
+    }
+
+    let checkpoint_secs = cfg.cache_checkpoint_time();
+    if checkpoint_secs == 0 {
+        return None;
+    }
+
+    Some((cfg.cache_file(), checkpoint_secs))
 }
 
 /// 🔐 A8：比对"现在这个任务"和"配置想要的"，得出该做什么。
@@ -1699,7 +1726,9 @@ const CACHE_MAGIC: &[u8; 8] = b"SMCACHE\0";
 /// - v3（组级参数机制）：`AnswerAffectingOpts` 新增 bind 级 `force-no-CNAME`。
 ///   同样是"缓存标记变了" —— v2 的条目是按旧口径算出来的（那时还没有这个键位），
 ///   混用会让两个配得不一样的监听互相借用答案，所以必须 +1 让旧档走"版本不兼容"路径。
-const CACHE_FORMAT_VERSION: u16 = 3;
+/// - v4（2026-12-19）：条目新增 tag 8 = AAAA 是否被压制（`aaaa_suppressed`）。
+///   重启后需保留该标记，否则 DNS64 会把双栈优选压掉的 AAAA 重新合成。
+const CACHE_FORMAT_VERSION: u16 = 4;
 /// 文件头长度：魔数 8 + 版本 2 + 条目数 4
 const CACHE_HEADER_LEN: usize = 14;
 /// 替换缓存文件失败时的重试次数与间隔（200ms × 2）
@@ -2004,6 +2033,11 @@ impl BinEncodable for DnsCacheEntry<DnsResponse> {
         encoder.emit_u16(opt_bytes.len() as u16)?;
         encoder.emit_vec(&opt_bytes)?;
 
+        // v4：记录「AAAA 被刻意压制」标记（双栈优选 A 胜出时压掉 AAAA），
+        // 否则重启后从缓存读回的条目丢失该标记，外层 DNS64 会把压掉的 AAAA 合成回来。
+        encoder.emit_u8(8)?;
+        encoder.emit_u8(u8::from(res.aaaa_suppressed()))?;
+
         Ok(())
     }
 }
@@ -2099,10 +2133,21 @@ impl<'r> BinDecodable<'r> for DnsCacheEntry {
             opts = serde_json::from_slice(bytes).map_err(|_| DecodeError::InsufficientBytes)?;
         }
 
+        // v4：tag 8 = AAAA 是否被压制。同样先偷看再读：条目背靠背排列，
+        // 下一条的起始字节是 0x01，不会与 8 混淆。
+        let mut aaaa_suppressed = false;
+        if decoder.peek().map(|t| t.unverified()) == Some(8) {
+            decoder.read_u8()?;
+            aaaa_suppressed = decoder.read_u8()?.unverified() != 0;
+        }
+
         let mut res: DnsResponse = message.into();
         res = res.with_valid_until(valid_until);
         if let Some(g) = group_name {
             res = res.with_name_server_group(g);
+        }
+        if aaaa_suppressed {
+            res.set_aaaa_suppressed(true);
         }
         let mut entry = DnsCacheEntry::new(res, valid_until, ecs, opts);
         entry.stats.hits = hits as usize;
@@ -2432,6 +2477,44 @@ mod cache_reload_tests {
                 checkpoint_secs: 30
             },
             "换了落盘节拍 → 按新节拍重建"
+        );
+    }
+
+    /// 🔐 编号 17：`cache-checkpoint-time 0` 必须禁用周期落盘，不能退化成每秒落盘。
+    #[test]
+    fn persist_want_is_none_when_checkpoint_time_is_zero() {
+        let cfg = RuntimeConfig::builder()
+            .with("cache-persist yes")
+            .with("cache-checkpoint-time 0")
+            .build()
+            .unwrap();
+        assert!(cfg.cache_persist(), "cache-persist 本身仍应保持开启");
+        assert_eq!(
+            persist_want(&cfg),
+            None,
+            "cache-checkpoint-time 为 0 时不得创建周期落盘任务"
+        );
+
+        let cfg = RuntimeConfig::builder()
+            .with("cache-persist yes")
+            .with("cache-checkpoint-time 3600")
+            .build()
+            .unwrap();
+        assert_eq!(
+            persist_want(&cfg),
+            Some((cfg.cache_file(), 3600)),
+            "非零节拍必须照常生成周期落盘任务"
+        );
+
+        let cfg = RuntimeConfig::builder()
+            .with("cache-persist no")
+            .with("cache-checkpoint-time 0")
+            .build()
+            .unwrap();
+        assert_eq!(
+            persist_want(&cfg),
+            None,
+            "cache-persist 关闭时同样不创建周期落盘任务"
         );
     }
 
@@ -2910,6 +2993,30 @@ mod cache_reload_tests {
         assert!(stopped.is_none(), "不该读坏：{stopped:?}");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].opts, opts, "选项必须原样读回");
+    }
+
+    #[test]
+    fn cache_entry_roundtrip_keeps_aaaa_suppressed_flag() {
+        // 带标记的条目：写→读 后标记必须保留
+        let mut entries = make_test_entries(1);
+        entries[0].data.set_aaaa_suppressed(true);
+        let mut buf = Vec::new();
+        DnsCacheEntry::serialize_many(entries.iter(), &mut buf).unwrap();
+        let (read_back, stopped) = deserialize_best_effort(&buf);
+        assert!(stopped.is_none(), "完整数据不该被报为坏条目");
+        assert_eq!(read_back.len(), 1);
+        assert!(
+            read_back[0].data.aaaa_suppressed(),
+            "写入的 aaaa_suppressed 标记必须随缓存往返保留"
+        );
+
+        // 普通条目：读回为 false
+        let plain = make_test_entries(1);
+        let mut buf2 = Vec::new();
+        DnsCacheEntry::serialize_many(plain.iter(), &mut buf2).unwrap();
+        let (back2, none2) = deserialize_best_effort(&buf2);
+        assert!(none2.is_none());
+        assert!(!back2[0].data.aaaa_suppressed());
     }
 
     /// 🔐 2026-09-17：格式版本不认识时必须**改名存档**、按冷启动继续，绝不当成正常数据加载。

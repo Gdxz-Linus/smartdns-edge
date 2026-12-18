@@ -36,9 +36,126 @@ fn read_resolv_conf<P: AsRef<Path>>(path: P) -> Result<(ResolverConfig, Resolver
 pub fn parse_resolv_conf<T: AsRef<[u8]>>(
     data: T,
 ) -> Result<(ResolverConfig, ResolverOpts), ProtoError> {
-    let parsed_conf = resolv_conf::Config::parse(&data)
+    // 在交给 resolv-conf 0.7.5 前先过滤：它遇到不认识的顶层指令或 options 子项时
+    // 会让整份 resolv.conf 解析失败（InvalidDirective / InvalidOption），进而丢掉全部系统 DNS。
+    let filtered = filter_unknown_resolv_conf_entries(data.as_ref());
+    let parsed_conf = resolv_conf::Config::parse(&filtered)
         .map_err(|e| io::Error::other(format!("Error parsing resolv.conf: {e}")))?;
     into_resolver_config(parsed_conf)
+}
+
+/// 过滤掉 `resolv-conf 0.7.5` 不认识的顶层指令与 `options` 子项。
+///
+/// 该库遇到未知指令会返回 `InvalidDirective`，遇到未知 options 键会返回 `InvalidOption`，
+/// 二者都会导致整份 `/etc/resolv.conf` 解析失败，使上层完全读不到系统 DNS。
+/// 这里只按指令关键字与 options 键名过滤，不校验具体值：例如非法 nameserver IP
+/// 仍原样交给库报错，避免把值错误静默跳过。
+fn filter_unknown_resolv_conf_entries(data: &[u8]) -> Vec<u8> {
+    const KNOWN_DIRECTIVES: [&str; 7] = [
+        "nameserver",
+        "domain",
+        "search",
+        "sortlist",
+        "options",
+        "lookup",
+        "family",
+    ];
+    const KNOWN_OPTIONS: [&str; 18] = [
+        "debug",
+        "ndots",
+        "timeout",
+        "attempts",
+        "rotate",
+        "no-check-names",
+        "inet6",
+        "ip6-bytestring",
+        "ip6-dotint",
+        "no-ip6-dotint",
+        "edns0",
+        "single-request",
+        "single-request-reopen",
+        "no-reload",
+        "trust-ad",
+        "no-tld-query",
+        "use-vc",
+        "no-aaaa",
+    ];
+
+    let mut filtered = Vec::with_capacity(data.len());
+
+    for (line_index, line) in data.split(|&byte| byte == b'\n').enumerate() {
+        if line_index > 0 {
+            filtered.push(b'\n');
+        }
+
+        // 与原库一致：行首（允许前导空格/Tab）为 '#' 或 ';' 的注释行原样保留，不做判定。
+        let first_non_blank = line
+            .iter()
+            .copied()
+            .find(|&byte| byte != b' ' && byte != b'\t');
+        if matches!(first_non_blank, Some(b'#' | b';')) {
+            filtered.extend_from_slice(line);
+            continue;
+        }
+
+        // 非 UTF-8 行不在这里处理，原样交给 resolv-conf，由它报 InvalidUtf8。
+        let Ok(line_str) = std::str::from_utf8(line) else {
+            filtered.extend_from_slice(line);
+            continue;
+        };
+
+        // 沿用原库口径：先按 ';' / '#' 截掉注释，再按空白拆词，避免误切值或行尾注释。
+        let content = line_str.split([';', '#']).next().unwrap_or_default();
+        let mut words = content.split_whitespace();
+        let Some(keyword) = words.next() else {
+            filtered.extend_from_slice(line);
+            continue;
+        };
+
+        if !KNOWN_DIRECTIVES.contains(&keyword) {
+            // 行号取原始文件行号（从 1 开始），不受前面跳过行影响。
+            tracing::warn!(
+                "ignoring unknown resolv.conf directive at line {}: {}",
+                line_index + 1,
+                keyword
+            );
+            continue;
+        }
+
+        if keyword != "options" {
+            filtered.extend_from_slice(line);
+            continue;
+        }
+
+        let mut kept_options = Vec::new();
+        let mut skipped_any = false;
+        for option in words {
+            let key = option.split_once(':').map_or(option, |(key, _)| key);
+            if KNOWN_OPTIONS.contains(&key) {
+                kept_options.push(option);
+            } else {
+                skipped_any = true;
+                tracing::warn!(
+                    "ignoring unknown resolv.conf option at line {}: {}",
+                    line_index + 1,
+                    option
+                );
+            }
+        }
+
+        if !skipped_any {
+            filtered.extend_from_slice(line);
+        } else if !kept_options.is_empty() {
+            filtered.extend_from_slice(b"options");
+            for option in kept_options {
+                filtered.push(b' ');
+                filtered.extend_from_slice(option.as_bytes());
+            }
+        }
+        // 若 options 行的所有子项都被剔除，则只保留该行位置（空行），不写入 options。
+    }
+
+    filtered
 }
 
 // TODO: use a custom parsing error type maybe?
@@ -169,6 +286,47 @@ mod tests {
         assert_eq!(cfg.name_servers()[0].ip, parsed.0.name_servers()[0].ip);
         assert_eq!(cfg.domain(), parsed.0.domain());
         is_default_opts(parsed.1);
+    }
+
+    #[test]
+    fn test_skips_unknown_directive() {
+        let parsed = parse_resolv_conf("nameserver 10.255.255.254 # keep\nlookup-policy foo\n")
+            .expect("unknown directive should be skipped");
+        assert_eq!(
+            parsed.0.name_servers()[0].ip,
+            IpAddr::from_str("10.255.255.254").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_skips_unknown_option() {
+        let parsed = parse_resolv_conf("nameserver 10.255.255.254\noptions edns0 unknown-opt\n")
+            .expect("unknown option should be skipped");
+        assert_eq!(
+            parsed.0.name_servers()[0].ip,
+            IpAddr::from_str("10.255.255.254").unwrap()
+        );
+        assert!(parsed.1.edns0);
+    }
+
+    #[test]
+    fn test_skips_unknown_option_in_mixed_line() {
+        let parsed = parse_resolv_conf(
+            "nameserver 10.255.255.254\noptions ndots:1 bogus edns0 trust-ad # trailing comment\n",
+        )
+        .expect("unknown option in mixed line should be skipped");
+        assert_eq!(parsed.1.ndots, 1);
+        assert!(parsed.1.edns0);
+    }
+
+    #[test]
+    fn test_unknown_directive_only_returns_no_nameservers() {
+        let error = parse_resolv_conf("lookup-policy foo\n")
+            .expect_err("config without nameservers should still fail");
+        assert!(
+            error.to_string().contains("no nameservers found in config"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

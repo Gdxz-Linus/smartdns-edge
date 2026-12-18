@@ -143,7 +143,12 @@ impl<P: ConnectionProvider> PoolState<P> {
         match e.kind() {
             QueryCaseMismatch => *skip_udp = true,
             Busy => busy.push(conn),
+            Timeout => {}
             Io(_) | NoConnections => {}
+            NoRecordsFound(NoRecords {
+                response_code: ResponseCode::ServFail | ResponseCode::Refused,
+                ..
+            }) => {}
             NoRecordsFound(NoRecords {
                 response_code: ResponseCode::NXDomain,
                 ..
@@ -306,11 +311,163 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use super::*;
-    use crate::config::NameServerConfig;
-    use crate::proto::op::Query;
-    use crate::proto::rr::{Name, RecordType};
+    use crate::config::{ConnectionConfig, NameServerConfig, ServerOrderingStrategy};
+    use crate::proto::op::{Message, Query, ResponseCode};
+    use crate::proto::rr::rdata::A;
+    use crate::proto::rr::{Name, RData, Record, RecordType};
     use crate::proto::runtime::TokioRuntimeProvider;
     use crate::proto::xfer::{DnsHandle, DnsRequestOptions};
+
+    #[derive(Clone)]
+    struct MockProvider;
+
+    impl ConnectionProvider for MockProvider {
+        type Conn = MockDnsHandle;
+        type FutureConn = std::future::Ready<Result<Self::Conn, ProtoError>>;
+        type RuntimeProvider = TokioRuntimeProvider;
+
+        fn new_connection(
+            &self,
+            _ip: IpAddr,
+            _config: &ConnectionConfig,
+            _options: &ResolverOpts,
+        ) -> Result<Self::FutureConn, std::io::Error> {
+            Ok(std::future::ready(Err(ProtoError::from(
+                "mock provider does not create connections",
+            ))))
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockDnsHandle {
+        reply: MockReply,
+    }
+
+    #[derive(Clone)]
+    enum MockReply {
+        Timeout,
+        Pending,
+        ResponseCode(ResponseCode),
+        Success,
+    }
+
+    impl DnsHandle for MockDnsHandle {
+        type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+
+        fn send(&self, request: DnsRequest) -> Self::Response {
+            let query = request.queries().first().cloned().unwrap_or_default();
+            let response = match self.reply {
+                MockReply::Timeout => Err(ProtoError::from(ProtoErrorKind::Timeout)),
+                MockReply::Pending => {
+                    return Box::pin(futures_util::stream::pending::<
+                        Result<DnsResponse, ProtoError>,
+                    >());
+                }
+                MockReply::ResponseCode(response_code) => Err(ProtoError::from(
+                    ProtoErrorKind::NoRecordsFound(NoRecords::new(query, response_code)),
+                )),
+                MockReply::Success => {
+                    let mut message = Message::response(0x1234, request.op_code());
+                    message.add_query(query.clone());
+                    message.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        60,
+                        RData::A(A::new(192, 0, 2, 1)),
+                    ));
+                    DnsResponse::from_message(message)
+                }
+            };
+            Box::pin(once(std::future::ready(response)))
+        }
+    }
+
+    async fn pool_lookup_with_first_reply(
+        first_reply: MockReply,
+        timeout: Duration,
+    ) -> Result<DnsResponse, ProtoError> {
+        let opts = Arc::new(ResolverOpts {
+            num_concurrent_reqs: 1,
+            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+            timeout,
+            ..ResolverOpts::default()
+        });
+
+        let config1 = NameServerConfig::udp(IpAddr::from([127, 0, 0, 1]));
+        let config2 = NameServerConfig::udp(IpAddr::from([127, 0, 0, 2]));
+
+        let first = NameServer::from_conn(
+            &config1,
+            config1.connections.first().unwrap().clone(),
+            Arc::clone(&opts),
+            MockDnsHandle {
+                reply: first_reply,
+            },
+            MockProvider,
+        );
+        let second = NameServer::from_conn(
+            &config2,
+            config2.connections.first().unwrap().clone(),
+            Arc::clone(&opts),
+            MockDnsHandle {
+                reply: MockReply::Success,
+            },
+            MockProvider,
+        );
+
+        let pool = NameServerPool::from_nameservers(vec![first, second], opts);
+        let name = Name::from_str("www.example.com.").unwrap();
+        pool.lookup(
+            Query::query(name, RecordType::A),
+            DnsRequestOptions::default(),
+        )
+        .first_answer()
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_pool_continues_on_timeout_servfail_and_refused() {
+        subscribe();
+        let default_timeout = ResolverOpts::default().timeout;
+
+        for reply in [
+            MockReply::Timeout,
+            MockReply::ResponseCode(ResponseCode::ServFail),
+            MockReply::ResponseCode(ResponseCode::Refused),
+        ] {
+            let response = pool_lookup_with_first_reply(reply, default_timeout)
+                .await
+                .expect("pool should fall back to the second name server");
+            assert_eq!(response.id(), 0x1234);
+        }
+
+        let error = pool_lookup_with_first_reply(
+            MockReply::ResponseCode(ResponseCode::FormErr),
+            default_timeout,
+        )
+        .await
+        .expect_err("FORMERR should not fall back to the second name server");
+        assert!(matches!(
+            error.kind(),
+            ProtoErrorKind::NoRecordsFound(NoRecords {
+                response_code: ResponseCode::FormErr,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_pending_response_times_out_and_falls_back() {
+        subscribe();
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            pool_lookup_with_first_reply(MockReply::Pending, Duration::from_millis(10)),
+        )
+        .await
+        .expect("pending response should time out instead of hanging")
+        .expect("pool should fall back after the response timeout");
+        assert_eq!(response.id(), 0x1234);
+    }
 
     #[ignore]
     // because of there is a real connection that needs a reasonable timeout

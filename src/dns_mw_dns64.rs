@@ -92,8 +92,19 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for Dns64Middlewa
                 }
                 RecordType::AAAA => {
                     let ttl = ctx.local_ttl() as u32;
+                    // 🔐 压制优先于合成（与内层 AddressMiddleware 同口径）：
+                    // force-AAAA-SOA（bind/组级/全局）或 force-qtype-SOA 28 时，
+                    // 这个特判分支也必须回 SOA，不得直接合成；bind 级 -no-rule-soa 时规则不生效。
+                    let aaaa_forced_soa = !ctx.server_opts().no_rule_soa()
+                        && (ctx.force_aaaa_soa()
+                            || ctx.cfg().force_qtype_soa().contains(&RecordType::AAAA));
                     let mut resp = DnsResponse::empty();
                     resp.add_query(query);
+                    if aaaa_forced_soa {
+                        resp.set_response_code(crate::libdns::proto::op::ResponseCode::NoError);
+                        resp.add_authority(crate::dns::forge_soa_record(name.clone(), ttl));
+                        return Ok(resp);
+                    }
                     for ip in ["192.0.0.170", "192.0.0.171"] {
                         let ipv4: Ipv4Addr = ip.parse().unwrap();
                         let Some(ipv6) = to_dns64(ipv6_net, ipv4) else {
@@ -377,6 +388,66 @@ mod tests {
         ipv6_addresses.sort();
 
         assert_eq!(ipv6_addresses, vec!["64:ff9b::c000:aa", "64:ff9b::c000:ab"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ipv4only_arpa_aaaa_respects_force_aaaa_soa() {
+        let cfg = RuntimeConfig::builder()
+            .with("dns64 64:ff9b::/96")
+            .with("force-AAAA-SOA yes")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::builder()
+            .with_extra_middleware(Dns64Middleware::new())
+            .build(cfg);
+        let response = search_with_query(
+            &mock,
+            "ipv4only.arpa.",
+            RecordType::AAAA,
+            DNSClass::IN,
+            "192.168.1.8:5300".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            response.answers().is_empty(),
+            "force-AAAA-SOA 下 ipv4only.arpa AAAA 不得返回合成地址"
+        );
+        assert!(
+            response
+                .authorities()
+                .iter()
+                .any(|r| r.record_type() == RecordType::SOA),
+            "应回 authority SOA（与 force-AAAA-SOA 在其他域名上的应答形态一致）"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_ipv4only_arpa_aaaa_respects_force_qtype_soa() {
+        let cfg = RuntimeConfig::builder()
+            .with("dns64 64:ff9b::/96")
+            .with("force-qtype-SOA 28")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::builder()
+            .with_extra_middleware(Dns64Middleware::new())
+            .build(cfg);
+        let response = search_with_query(
+            &mock,
+            "ipv4only.arpa.",
+            RecordType::AAAA,
+            DNSClass::IN,
+            "192.168.1.8:5300".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(response.answers().is_empty());
+        assert!(
+            response
+                .authorities()
+                .iter()
+                .any(|r| r.record_type() == RecordType::SOA)
+        );
     }
 
     /// 🔐 P2-5 补齐：未配 dns64 前缀的组不拦截 ipv4only.arpa（原样穿透到内层）。

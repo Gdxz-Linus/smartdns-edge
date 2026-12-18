@@ -93,15 +93,22 @@ impl NomParser for SVCB {
                 )
             },
         );
+        // RFC 9460 的 `ech` 配置值是标准 Base64 文本，写入记录前要解码成二进制。
+        // 只在 `param_key("ech")` 命中后 `cut`：解码失败直接返回解析错误，
+        // 不让下方零宽 `space0` 分支把它吞成一条不完整的 HTTPS 记录。
         let ech = map(
             preceded(
                 param_key("ech"),
-                delimited(char('"'), is_not("\""), char('"')),
+                cut(delimited(
+                    char('"'),
+                    map_res(is_not("\""), base64::decode),
+                    char('"'),
+                )),
             ),
             |ech| {
                 (
                     SvcParamKey::EchConfigList,
-                    SvcParamValue::EchConfigList(EchConfigList(ech.as_bytes().to_vec())),
+                    SvcParamValue::EchConfigList(EchConfigList(ech)),
                 )
             },
         );
@@ -144,9 +151,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_parse_svcb_rejects_invalid_ech_base64() {
+        assert!(
+            SVCB::parse(r#"ech="aaa""#).is_err(),
+            "ech 不是合法 Base64 时必须返回解析错误，不能把原文当成二进制"
+        );
+
+        // 经由 https-record 入口解析时，非法 Base64 要拒绝整行，而不是留下一条空记录。
+        assert!(
+            parse_config(r#"https-record /example.com/ ech="aaa""#).is_err(),
+            "非法 ech 必须让整条 https-record 配置解析失败"
+        );
+    }
+
+    #[test]
     fn test_parse_svcb() {
         assert_eq!(
-            SVCB::parse(r#"ech="aaa""#),
+            SVCB::parse(r#"ech="AQID""#),
             Ok((
                 "",
                 SVCB::new(
@@ -154,7 +175,7 @@ mod tests {
                     ".".parse().unwrap(),
                     vec![(
                         SvcParamKey::EchConfigList,
-                        SvcParamValue::EchConfigList(EchConfigList(b"aaa".to_vec()))
+                        SvcParamValue::EchConfigList(EchConfigList(vec![1, 2, 3]))
                     ),]
                 )
             ))

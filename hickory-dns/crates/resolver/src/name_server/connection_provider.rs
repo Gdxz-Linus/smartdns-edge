@@ -185,7 +185,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
             #[cfg(feature = "__tls")]
             (ProtocolConfig::Tls { server_name }, _) => {
                 let timeout = options.timeout;
-                let tcp_future = self.connect_tcp(remote_addr, None, None);
+                let tcp_future = self.connect_tcp(remote_addr, config.bind_addr, Some(timeout));
 
                 let Ok(server_name) = ServerName::try_from(&**server_name) else {
                     return Err(io::Error::new(
@@ -214,7 +214,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                 // 这里不设 `-http-host`：请求头 Host 与 SNI 名字保持一致（原行为）。
                 // 单独指定 Host 的入口在 smartdns 自己的 custom provider（见 src/libdns/custom/）。
                 Connecting::Https(DnsExchange::connect(HttpsClientConnect::new(
-                    self.connect_tcp(remote_addr, None, None),
+                    self.connect_tcp(remote_addr, config.bind_addr, Some(options.timeout)),
                     Arc::new(options.tls_config.clone()),
                     remote_addr,
                     server_name.clone(),

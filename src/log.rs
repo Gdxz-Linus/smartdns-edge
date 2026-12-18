@@ -29,6 +29,21 @@ use tracing_subscriber::{
 
 static INIT_CONSOLE_LEVEL: OnceLock<Level> = OnceLock::new();
 
+/// 命令行显式要求 DEBUG 或更详细日志（-v 及以上）时，强制输出到控制台。
+fn should_force_console(cli_level: Option<Level>) -> bool {
+    matches!(cli_level, Some(level) if level >= Level::DEBUG)
+}
+
+/// 合并配置级别与命令行级别：配置缺失时默认 ERROR，命令行显式给出时取更详细者。
+fn effective_level(config_level: Option<Level>, cli_level: Option<Level>) -> Level {
+    match (config_level, cli_level) {
+        (Some(cfg), Some(cli)) => cfg.max(cli),
+        (Some(cfg), None) => cfg,
+        (None, Some(cli)) => cli,
+        (None, None) => Level::ERROR,
+    }
+}
+
 type MappedFile = crate::infra::mapped_file::MutexMappedFile;
 
 #[allow(clippy::too_many_arguments)]
@@ -45,12 +60,9 @@ pub fn make_dispatch<P: AsRef<Path>>(
     syslog: bool,
 ) -> Dispatch {
     let cli_level = INIT_CONSOLE_LEVEL.get().cloned();
-    let level = match (level, cli_level) {
-        (Some(cfg), Some(cli)) => cfg.max(cli),
-        (Some(cfg), None) => cfg,
-        (None, Some(cli)) => cli,
-        (None, None) => Level::ERROR,
-    };
+    // 命令行要求 DEBUG 或更详细日志时强制打开控制台，避免 -v 调试时看不到输出。
+    let to_console = to_console || should_force_console(cli_level);
+    let level = effective_level(level, cli_level);
 
     // 🔐 P3：打开日志文件之前，先把它的目录准备好。
     // 以前这步是在 `build.rs` 里建 `./logs`（源码树只读时连构建都过不去），跟源码树无关的
@@ -411,6 +423,59 @@ mod tests {
     #[test]
     fn test_log_level_cmp() {
         assert_eq!(Level::INFO.max(Level::DEBUG), Level::DEBUG);
+    }
+
+    #[test]
+    fn effective_level_keeps_config_without_cli_and_applies_explicit_cli() {
+        assert_eq!(
+            effective_level(Some(Level::ERROR), None),
+            Level::ERROR,
+            "未给 -v/-q 时配置的 ERROR 不能被默认 INFO 抬高"
+        );
+        assert_eq!(
+            effective_level(Some(Level::ERROR), Some(Level::INFO)),
+            Level::INFO,
+            "命令行显式给出级别时按原有 max 规则生效"
+        );
+        assert_eq!(
+            effective_level(None, None),
+            Level::ERROR,
+            "配置与命令行都未给级别时默认 ERROR"
+        );
+        assert_eq!(
+            effective_level(None, Some(Level::WARN)),
+            Level::WARN,
+            "仅命令行给 -q 时使用 WARN"
+        );
+        assert_eq!(
+            effective_level(Some(Level::INFO), Some(Level::DEBUG)),
+            Level::DEBUG,
+            "命令行 -v 必须覆盖更安静的配置级别"
+        );
+    }
+
+    #[test]
+    fn test_should_force_console() {
+        assert!(
+            should_force_console(Some(Level::DEBUG)),
+            "DEBUG（-v）必须强制打开控制台"
+        );
+        assert!(
+            should_force_console(Some(Level::TRACE)),
+            "TRACE 更详细，也必须强制打开控制台"
+        );
+        assert!(
+            !should_force_console(Some(Level::INFO)),
+            "默认 INFO 不应强制打开控制台"
+        );
+        assert!(
+            !should_force_console(Some(Level::WARN)),
+            "-q（WARN）不应强制打开控制台"
+        );
+        assert!(
+            !should_force_console(None),
+            "未设置命令行级别时不应强制打开控制台"
+        );
     }
 }
 

@@ -26,10 +26,18 @@ impl SpeedCheckMode {
     }
 
     pub fn to_ping_addrs(self, ip_addrs: &[IpAddr]) -> Vec<PingAddr> {
-        ip_addrs
-            .iter()
-            .flat_map(|ip| self.to_ping_addr(*ip))
-            .collect()
+        let mut seen: Vec<IpAddr> = Vec::with_capacity(ip_addrs.len());
+        let mut out = Vec::with_capacity(ip_addrs.len());
+        for &ip in ip_addrs {
+            if seen.contains(&ip) {
+                continue;
+            }
+            seen.push(ip);
+            if let Some(addr) = self.to_ping_addr(ip) {
+                out.push(addr);
+            }
+        }
+        out
     }
 }
 
@@ -267,5 +275,23 @@ mod dualstack_selection_tests {
             resolve_dualstack_selection(Some(Some(true)), Some(false), Some(false)),
             "域名规则**写了** true ⇒ 必须压住组级的 false（两层语义不能混）"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::SpeedCheckMode;
+
+    #[test]
+    fn to_ping_addrs_deduplicates_preserving_order() {
+        let ip1: IpAddr = "1.1.1.1".parse().unwrap();
+        let ip2: IpAddr = "8.8.8.8".parse().unwrap();
+        let ping_addrs = SpeedCheckMode::Ping.to_ping_addrs(&[ip1, ip1, ip2]);
+
+        assert_eq!(ping_addrs.len(), 2);
+        assert_eq!(ping_addrs[0].ip_addr(), ip1);
+        assert_eq!(ping_addrs[1].ip_addr(), ip2);
     }
 }

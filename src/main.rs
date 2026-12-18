@@ -124,7 +124,13 @@ impl Cli {
     #[inline]
     pub fn run(self) {
         // 🌟 核心修复 1：重命名日志锁，避免被下方的变量同名覆盖！
-        let log_guard = self.log_level().map(log::console);
+        // 仅在命令行显式给过 -v/-q 时才写入命令行级别；无参数时默认 Verbosity 的
+        // log_level() 仍返回 INFO，无条件写入会把配置里的 log-level error 抬回 INFO。
+        let log_guard = if self.is_log_level_present() {
+            self.log_level().map(log::console)
+        } else {
+            None
+        };
 
         match self.command {
             Commands::Run {
@@ -860,6 +866,11 @@ mod run_user {
             .unwrap_or_else(|| user.primary_group_id());
 
         keepcaps()?;
+
+        // Linux 进程除主组外还有附加组。以 root 启动时，附加组列表会带着 root 所属的组（含 gid 0）；
+        // 只改主组与用户不会改动附加组。必须在仍持有 root 权限、实际降权之前，将附加组替换为
+        // 目标用户自己的组，否则降权后仍能读取仅 root 组可读的文件。
+        set_groups(username, gid)?;
         set_gid(gid)?;
         set_uid(uid)?;
 
@@ -874,6 +885,22 @@ mod run_user {
 
         log::info!("now running as uid: {uid}, gid: {gid} (euid: {euid}, egid: {egid})");
 
+        Ok(())
+    }
+
+    // 选用方案 a（libc::initgroups）：按用户名查询目标用户的组并替换当前进程的附加组列表，
+    // 同时把传入的 gid 作为基组，比手工查询再调用 setgroups 更简洁、行为更明确。
+    #[inline]
+    fn set_groups(username: &str, gid: u32) -> io::Result<()> {
+        let c_username = std::ffi::CString::new(username).map_err(|err| {
+            io::Error::other(format!("Failed to set supplementary groups: {err}"))
+        })?;
+        if unsafe { libc::initgroups(c_username.as_ptr(), gid) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(io::Error::other(format!(
+                "Failed to set supplementary groups: {err}"
+            )));
+        }
         Ok(())
     }
 

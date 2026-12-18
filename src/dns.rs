@@ -265,22 +265,23 @@ impl DnsContext {
     }
 
     pub fn server_group_name(&self) -> &str {
-        match self.server_opts().group() {
-            Some(n) => n,
-            None => {
-                let mut node = self.domain_rule.as_ref();
+        if let Some(n) = self.server_opts().group() {
+            return n;
+        }
 
-                while let Some(rule) = node {
-                    if let Some(name) = rule.nameserver.as_deref() {
-                        return name;
-                    }
+        if !self.server_opts().no_rule_nameserver() {
+            let mut node = self.domain_rule.as_ref();
 
-                    node = rule.zone();
+            while let Some(rule) = node {
+                if let Some(name) = rule.nameserver.as_deref() {
+                    return name;
                 }
 
-                "default"
+                node = rule.zone();
             }
         }
+
+        "default"
     }
 }
 

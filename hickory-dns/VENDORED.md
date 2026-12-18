@@ -219,7 +219,69 @@ NXDomain 应答快速返回 Bogus（修复前该测试会死循环超时）。
 `ProtoError` 错误流，避免请求排队时击毁工作线程。IPv6 多播 mDNS 未指定网卡接口时，
 由原本的直接 `panic!` 改为返回标准 `io::Error` 向上抛出。
 
+### 4.11 源码审查 P1 三条修复（2026-12-18，编号 150/163/164）
+
+三条都在内嵌库当前主程序「未接线」的路径上；按「内嵌即自有代码、发现即修」处理。
+
+1. **编号 150 · DoH 服务端请求体上限改听协议上限**（`crates/proto/src/h2/h2_server.rs`）：
+   `message_from_post` 原先把 `max_len` 直接取客户端请求头的 `Content-Length` 声明值，
+   客户端写多大就收多大。改为：新增 `const MAX_DNS_MESSAGE: usize = 65535`；
+   声明值超过 65535 时在循环前直接返回错误（不读请求体）；未声明按 65535 收；
+   声明值在 1..=65535 时用声明值；`bytes.len() + frame.len()` 改用 `checked_add`。
+   新增单测 `rejects_oversized_declared_body_before_reading`。`h3_server.rs` 核对后无请求体读取路径，未改。
+
+2. **编号 163 · 上游池失败分类补 Timeout / SERVFAIL / REFUSED**
+   （`crates/resolver/src/name_server/name_server_pool.rs`）：
+   `process_res` 的 `match e.kind()` 新增 `Timeout => {}` 与
+   `NoRecordsFound { response_code: ServFail | Refused, .. } => {}`，
+   让这三种失败归入「换下一台继续试」，不再让第一台超时或回 SERVFAIL 就整批放弃。
+   `_ => ReturnErr(e)` 与其他分支未动。新增测试
+   `test_pool_continues_on_timeout_servfail_and_refused`（含 FORMERR 反例）。
+
+3. **编号 164 · DoH/DoH3 传下 bind_addr 与 timeout，并给响应等待加超时**：
+   - `connection_provider.rs`：TLS 分支（188 行）与 HTTPS 分支（217 行）的 `connect_tcp`
+     由 `(remote_addr, None, None)` 改为 `(remote_addr, config.bind_addr, Some(timeout))`；
+     H3 分支核对后本已把 `config.bind_addr` 传给 `binder.bind_quic`，未改。
+   - `name_server.rs`：`NameServerState::send` 里把 `client.send(request).first_answer().await`
+     包进 `RuntimeProvider::Timer::timeout(self.options.timeout, ...)`，超时映射为
+     `ProtoError::from(ProtoErrorKind::Timeout)`；失败分支仍走 `set_status(Failed)` 与
+     `record_connection_failure()`。新增测试 `test_pending_response_times_out_and_falls_back`。
+
+**验证**：Windows 宿主与 WSL Linux 各跑一轮「先未修复（应失败）、后已修复（应通过）」：
+`h2_server` 2 条（`test_from_post` + 新增）两平台均 2 过 0 败；
+`hickory-resolver` 新测试两平台均通过；`cargo check --offline`（根）通过。
+
 **批次十六补充**：DoH3 响应体累积增加 65535 字节硬上限，声明长度超限时提前拒绝。
+
+### 4.12 源码审查 A 档 P2 第 5 批 · 系统 DNS 来源容错（2026-12-18，编号 170）
+
+**文件**：`crates/resolver/src/system_conf/unix.rs`
+
+- **改动**：`parse_resolv_conf` 在调用 `resolv_conf::Config::parse` 前新增
+  `filter_unknown_resolv_conf_entries` 预过滤：
+  - 顶层只保留 `resolv-conf 0.7.5` 认识的 7 个指令
+    （`nameserver`、`domain`、`search`、`sortlist`、`options`、`lookup`、`family`），
+    未知指令整行跳过；
+  - `options` 行只保留 18 个已知子项（`debug`、`ndots`、`timeout`、`attempts`、`rotate`、
+    `no-check-names`、`inet6`、`ip6-bytestring`、`ip6-dotint`、`no-ip6-dotint`、`edns0`、
+    `single-request`、`single-request-reopen`、`no-reload`、`trust-ad`、`no-tld-query`、
+    `use-vc`、`no-aaaa`），未知子项逐项剔除，同一行中已知子项保留；
+  - 沿用原库口径先按 `;`/`#` 截注释再按空白拆词；空行与行首注释原样保留，
+    非 UTF-8 行与指令值错误（如非法 nameserver IP）仍交给原库报错；
+  - 每次跳过用 `tracing::warn!` 输出原始文件行号（1-based）与被忽略的指令/选项；
+  - 过滤后仍无 nameserver 时保留原 `no nameservers found in config` 错误。
+  新增 4 个单测：`test_skips_unknown_directive`、`test_skips_unknown_option`、
+  `test_skips_unknown_option_in_mixed_line`、`test_unknown_directive_only_returns_no_nameservers`。
+- **原因**：`resolv-conf 0.7.5` 的 `Config::parse` 遇到未知顶层指令返回 `InvalidDirective`，
+  遇到未知 `options` 键返回 `InvalidOption`，二者都会令整份 `/etc/resolv.conf` 解析失败，
+  主工程 `BootstrapResolver::from_system_conf` 随之退化为无系统 DNS，域名形式的 DoH/DoT
+  上游全部失败。
+- **验证**：Windows 宿主上该模块受 `#[cfg(unix)]` 门控，直接运行
+  `cargo test --manifest-path hickory-dns/Cargo.toml -p hickory-resolver --offline system_conf`
+  为 0 条（54 filtered）；在临时副本中仅解除该门控并用与主工程一致的 `resolv-conf 0.7.5`
+  运行同一份 `unix.rs`：修复前 10 条中 6 过 / 4 败（4 条新增测试均失败），修复后
+  10 过 / 0 败。根仓库 `cargo check --offline` 通过、`cargo clippy --offline` 零告警、
+  `cargo fmt -p smartdns -- --check` 通过、`cargo test --offline dns_conf::` 140 过 / 0 败。
 
 ### 4.6 拷进来时就带着的改动（**不是我们改的**，内容已无法追溯）
 

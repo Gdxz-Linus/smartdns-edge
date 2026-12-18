@@ -102,6 +102,14 @@ impl Cli {
             .map(|s| s.to_string())
             .and_then(|s| log::Level::from_str(&s).ok())
     }
+
+    /// 命令行是否显式给过 `-v` 或 `-q`。
+    ///
+    /// 未给参数时 `Verbosity::log_level()` 仍返回默认 `INFO`，因此不能在 `main.rs`
+    /// 里用 `log_level()` 是否为空来判断命令行有没有覆盖配置。
+    pub fn is_log_level_present(&self) -> bool {
+        self.verbose.is_present()
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -292,6 +300,21 @@ mod tests {
 
         let cli = Cli::parse_from(["smartdns", "run", "-c", "/etc/smartdns.conf", "-qqqqq"]);
         assert_eq!(cli.log_level(), None);
+    }
+
+    #[test]
+    fn test_cli_verbosity_is_present_only_when_flag_given() {
+        let cli = Cli::parse_from(["smartdns", "run", "-c", "/etc/smartdns.conf"]);
+        assert!(
+            !cli.is_log_level_present(),
+            "未给 -v/-q 时不得覆盖配置的 log-level"
+        );
+
+        let cli = Cli::parse_from(["smartdns", "run", "-c", "/etc/smartdns.conf", "-v"]);
+        assert!(cli.is_log_level_present(), "-v 必须视为显式覆盖");
+
+        let cli = Cli::parse_from(["smartdns", "run", "-c", "/etc/smartdns.conf", "-q"]);
+        assert!(cli.is_log_level_present(), "-q 必须视为显式覆盖");
     }
 
     #[test]
