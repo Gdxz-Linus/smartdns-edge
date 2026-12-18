@@ -94,3 +94,5 @@ SmartDNS Edge 能够并发请求多个上游 DNS，并对返回的众多 IP 进�
    ```Shell
    dns64 64:ff9b::/96
    ```
+
+**压制优先于合成**：同时配了 `force-AAAA-SOA yes`（或 `force-qtype-SOA 28`）与 `dns64` 时，AAAA 查询一律回空 SOA，不会合成 IPv6 地址——包括 `ipv4only.arpa` 这个 NAT64 探测域名（它的 AAAA 特判也会遵守压制指令）。

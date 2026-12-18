@@ -92,3 +92,5 @@ If you are in an IPv6-only network, SmartDNS Edge natively supports DNS64, which
 
 Shell
 dns64 64:ff9b::/96
+
+**Suppression beats synthesis**: when `force-AAAA-SOA yes` (or `force-qtype-SOA 28`) is configured together with `dns64`, AAAA queries always return an empty SOA and no IPv6 address is synthesized — including `ipv4only.arpa`, the NAT64 detection name (its AAAA special case also honors the suppression directive).

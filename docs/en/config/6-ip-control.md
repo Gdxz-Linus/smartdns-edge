@@ -26,6 +26,10 @@ Whitelist: Only accept IPs within this specified range; discard all others
 whitelist-ip 10.0.0.0/8
 ```
 
+**Note**: choose one direction only. Writing `-blacklist-ip` and `-whitelist-ip` on the same upstream or `ip-rules` line fails at startup (or on config reload) with the offending line number, so a contradictory setup never runs.
+
+The blacklist/whitelist only takes effect on upstreams that enable it: add `-blacklist-ip` or `-whitelist-ip` to the upstream line. If an upstream has `-whitelist-ip` but no `whitelist-ip` range is configured at all, a warning is logged at startup and every IP returned by that upstream is discarded (an empty whitelist accepts nothing).
+
 ## 6.2 IP Aliasing & CDN Acceleration
 
 CDN providers like Cloudflare use Anycast routing. You can use speed-testing tools to find the single "super node IP" with the lowest latency from your local network, and forcefully map the entire Cloudflare subnet to this node. This massively accelerates access to millions of websites hosted on that CDN.

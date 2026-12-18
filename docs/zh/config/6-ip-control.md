@@ -26,6 +26,10 @@ blacklist-ip 192.168.1.0/24
 whitelist-ip 10.0.0.0/8
 ```
 
+**注意**：`blacklist-ip` 与 `whitelist-ip` 只能选一个方向用。同一条上游或 `ip-rules` 上把 `-blacklist-ip` 和 `-whitelist-ip` 同时写上，启动（或重载配置）时直接报错并指出行号，不会带着矛盾配置运行。
+
+黑白名单要在上游上启用才生效：给上游行加 `-blacklist-ip` 或 `-whitelist-ip` 开关。如果给上游写了 `-whitelist-ip` 却一个 `whitelist-ip` 网段都没配，启动时会打一条告警，同时该上游返回的 IP 会全部被丢弃（白名单为空等于全不通过）。
+
 ## 6.2 IP 别名与 CDN 加速 (IP Aliasing)
 
 Cloudflare 等 CDN 提供商的节点通常使用 Anycast（任播）技术。您可以利用测速工具找出您本地网络访问 Cloudflare 延迟最低的那个“超级节点 IP”，并强制将整个 Cloudflare 的网段映射到这个节点上，实现对数以百万计的网站的极速加速。
