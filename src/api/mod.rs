@@ -302,6 +302,25 @@ pub fn set_configured_token(token: Option<String>) {
     }
 }
 
+/// 热重载时配置里的 `api-token` 被删掉 / 为空白：撤销当前口令。
+///
+/// 清掉当前生效的口令与「口令来自用户配置」的标记，之后 `api_token()` 会回到
+/// 环境变量 / 随机生成的老路（即回到「没有配置口令」的状态）。
+/// 调用方（`reload_inner`）需先用新配置跑过 `check_exposure`，确保后台没有对外暴露。
+pub fn revoke_configured_token() {
+    let had = API_TOKEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    *API_TOKEN.write().unwrap_or_else(|e| e.into_inner()) = None;
+    API_TOKEN_FROM_USER.store(false, std::sync::atomic::Ordering::Relaxed);
+    if had {
+        crate::log::warn!(
+            "the management console token was removed from the configuration: the old token no longer works and a new token will be generated (or taken from SMARTDNS_API_TOKEN) on the next use"
+        );
+    }
+}
+
 /// 用户自己配置过口令吗？（只看配置与环境变量，**不做任何生成**——给启动检查用，
 /// 免得"拒绝启动"之前还先打印出一个随机口令，让人以为服务已经起来了）
 pub fn has_configured_token(config_token: Option<&str>) -> bool {
@@ -845,11 +864,16 @@ mod auth_limit_tests {
 mod p2_9_tests {
     use super::*;
 
+    /// 全局 API 口令是进程共享状态；cargo 默认并行执行用例，必须串行，
+    /// 否则轮换与撤销互相覆盖（与 `main.rs` 的 `TEST_LOCK` 同一做法）。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 🔐 P2-9：热重载改 api-token 后，新口令必须立即生效、旧口令立即失效；
-    /// 空/空白口令不覆盖已有口令。
-    /// 全局口令是共享状态，故合并为一个测试按顺序验证完整序列。
+    /// 删除/清空口令则撤销旧口令（见 `test_revoke_configured_token`）。
     #[test]
     fn test_token_rotation_on_reload() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         // 首次登记
         set_configured_token(Some("token-first".into()));
         assert_eq!(api_token().as_str(), "token-first");
@@ -865,19 +889,24 @@ mod p2_9_tests {
         // 再改（确认轮换可重复）
         set_configured_token(Some("token-third".into()));
         assert_eq!(api_token().as_str(), "token-third");
+    }
 
-        // 空/空白口令不覆盖
-        set_configured_token(None);
-        assert_eq!(
+    #[test]
+    fn test_revoke_configured_token() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_configured_token(Some("token-revoke-me".into()));
+        assert_eq!(api_token().as_str(), "token-revoke-me");
+        assert!(api_token_configured(), "刚设完口令，应标记为来自用户配置");
+
+        revoke_configured_token();
+
+        // 撤销后：不再标记为来自用户配置，且取不到旧口令
+        assert!(!api_token_configured(), "撤销后不应再声称口令来自用户配置");
+        assert_ne!(
             api_token().as_str(),
-            "token-third",
-            "空口令不应覆盖已有口令"
-        );
-        set_configured_token(Some("   ".into()));
-        assert_eq!(
-            api_token().as_str(),
-            "token-third",
-            "纯空白口令不应覆盖已有口令"
+            "token-revoke-me",
+            "撤销后旧口令不得继续生效"
         );
     }
 }

@@ -223,12 +223,20 @@ impl FromStr for DnsUrl {
 
         let options = Params::from(url.fragment().unwrap_or_default());
 
+        // 🔐 编号 24：握手名字（SNI / QUIC 的 server_name）不能带方括号 —— `url::Host` 的
+        // Display 对 IPv6 输出 `[::1]`，TLS 的 `ServerName::try_from` 与 QUIC 的
+        // `endpoint.connect` 都不认括号，导致 IPv6 字面量上游永远建不了连。
+        // 这里只取「无括号的地址文本」；URL 展示（`Display`）仍走 `host`，保持带括号写法不变。
         let server_name: Arc<str> = if let Host::Domain(domain) = &host {
             Some(domain.to_string())
         } else {
             params.get("host").map(|s| s.to_string())
         }
-        .unwrap_or_else(|| host.to_string())
+        .unwrap_or_else(|| match &host {
+            Host::Ipv4(ip) => ip.to_string(),
+            Host::Ipv6(ip) => ip.to_string(),
+            Host::Domain(domain) => domain.to_string(),
+        })
         .into();
 
         let path = if url.path() == "" || (url.path() == "/" && !is_endwith_slash) {
@@ -1083,6 +1091,25 @@ mod tests {
         assert_eq!(url.port(), 53);
         assert_eq!(url.to_string(), "udp://[240e:1f:1::1]");
         assert!(url.ip().is_some());
+    }
+
+    #[test]
+    fn test_ipv6_literal_handshake_name_has_no_brackets() {
+        // 🔐 编号 24：握手名字（SNI / QUIC server_name）不带方括号；URL 展示仍带
+        let url = DnsUrl::from_str("[240e:1f:1::1]").unwrap();
+        assert_eq!(url.name().as_ref(), "240e:1f:1::1", "握手名字不得带方括号");
+        assert_eq!(
+            url.host().to_string(),
+            "[240e:1f:1::1]",
+            "URL 展示仍带方括号"
+        );
+        assert_eq!(url.to_string(), "udp://[240e:1f:1::1]");
+
+        let url = DnsUrl::from_str("tls://[::1]:853").unwrap();
+        assert_eq!(url.name().as_ref(), "::1");
+        // ?host= 优先的旧语义不变
+        let url = DnsUrl::from_str("tls://[::1]?host=dns.example.com").unwrap();
+        assert_eq!(url.name().as_ref(), "dns.example.com");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use crate::dns::{
     DefaultSOA, DnsContext, DnsError, DnsRequest, DnsResponse, Name, RData, RecordType,
@@ -39,9 +40,17 @@ impl ZoneProvider for LocalPtrZoneProvider {
 
         // 1. 匹配本机特有域名
         if self.server_names.contains(name) {
-            return Ok(Some(DnsResponse::from_rdata(
-                query.original().to_owned(),
+            let ttl = crate::dns::local_reply_ttl(ctx);
+            let original = query.original().to_owned();
+            let record = crate::dns::Record::from_rdata(
+                original.name().clone(),
+                ttl,
                 RData::PTR(PTR(ctx.cfg().server_name())),
+            );
+            return Ok(Some(DnsResponse::new_with_deadline(
+                original,
+                vec![record],
+                Instant::now() + Duration::from_secs(ttl as u64),
             )));
         }
 
@@ -76,9 +85,10 @@ impl ZoneProvider for LocalPtrZoneProvider {
                 res.add_query(query.original().to_owned());
                 res.set_response_code(ResponseCode::NXDomain);
 
+                let soa_ttl = crate::dns::local_reply_ttl(ctx);
                 let soa = crate::dns::Record::from_rdata(
                     crate::dns::Name::root(),
-                    3600,
+                    soa_ttl,
                     crate::dns::RData::default_soa(),
                 );
                 res.add_authority(soa);

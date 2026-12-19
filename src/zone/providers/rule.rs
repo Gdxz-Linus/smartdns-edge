@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::config::HttpsRecordRule;
 use crate::dns::*;
 use crate::middleware::Next;
@@ -18,9 +20,14 @@ impl RuleZoneProvider {
         match req.query().query_type() {
             RecordType::SRV => {
                 if let Some(srv) = ctx.domain_rule.get_ref(|r| r.srv.as_ref()) {
-                    return Ok(Some(DnsResponse::from_rdata(
-                        req.query().original().to_owned(),
-                        RData::SRV(srv.clone()),
+                    let ttl = crate::dns::local_reply_ttl(ctx);
+                    let query = req.query().original().to_owned();
+                    let record =
+                        Record::from_rdata(query.name().clone(), ttl, RData::SRV(srv.clone()));
+                    return Ok(Some(DnsResponse::new_with_deadline(
+                        query,
+                        vec![record],
+                        Instant::now() + Duration::from_secs(ttl as u64),
                     )));
                 }
             }
@@ -29,10 +36,15 @@ impl RuleZoneProvider {
                     match https_rule {
                         HttpsRecordRule::Ignore => (),
                         HttpsRecordRule::SOA => {
-                            return Ok(Some(DnsResponse::from_rdata(
-                                req.query().original().to_owned(),
-                                RData::default_soa(),
-                            )));
+                            use crate::libdns::proto::op::ResponseCode;
+                            let ttl = crate::dns::local_reply_ttl(ctx);
+                            let query = req.query().original().to_owned();
+                            let name = query.name().clone();
+                            let mut resp = DnsResponse::empty();
+                            resp.add_query(query);
+                            resp.set_response_code(ResponseCode::NoError);
+                            resp.add_authority(crate::dns::forge_soa_record(name, ttl));
+                            return Ok(Some(resp));
                         }
                         HttpsRecordRule::Filter {
                             no_ipv4_hint,
@@ -66,9 +78,17 @@ impl RuleZoneProvider {
                             return Ok(Some(lookup));
                         }
                         HttpsRecordRule::RecordData(https) => {
-                            return Ok(Some(DnsResponse::from_rdata(
-                                req.query().original().to_owned(),
+                            let ttl = crate::dns::local_reply_ttl(ctx);
+                            let query = req.query().original().to_owned();
+                            let record = Record::from_rdata(
+                                query.name().clone(),
+                                ttl,
                                 RData::HTTPS(https.clone()),
+                            );
+                            return Ok(Some(DnsResponse::new_with_deadline(
+                                query,
+                                vec![record],
+                                Instant::now() + Duration::from_secs(ttl as u64),
                             )));
                         }
                     }

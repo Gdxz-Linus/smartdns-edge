@@ -552,7 +552,10 @@ async fn new_connection(
             let timeout = options.timeout;
             let tcp_future = runtime_proviver.connect_tcp(server_addr, bind_addr, None);
 
-            let server_name = server.host().to_string();
+            // 🔐 编号 66：与 DoH/DoQ/DoH3 统一用 `server.name()`（握手名字）。
+            // 原来取 `server.host().to_string()`：IPv6 会带方括号导致 `ServerName::try_from` 报
+            // `invalid server name`；且 `-host-name` / `?host=` 对本分支不生效。
+            let server_name = server.name().to_string();
 
             let Ok(server_name) = ServerName::try_from(server_name.as_str()) else {
                 return Err(io::Error::new(
@@ -903,10 +906,141 @@ impl QuicSocketBinder for TokioRuntimeProvider {
         local_addr: SocketAddr,
         server_addr: SocketAddr,
     ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
-        use quinn::Runtime;
         let socket =
             prepare_quic_socket(local_addr, server_addr, self.so_mark, self.device.clone())?;
-        quinn::TokioRuntime.wrap_udp_socket(socket)
+        // 🔐 编号 67：不再用 `quinn::TokioRuntime.wrap_udp_socket`，换成自己的包装
+        // （macOS / BSD 上对已连接套接字改不带地址发送，绕开 EISCONN）。
+        let connected = socket.peer_addr().is_ok();
+        let inner = quinn::udp::UdpSocketState::new((&socket).into())?;
+        let io = Arc::new(tokio::net::UdpSocket::from_std(socket)?);
+        Ok(Arc::new(QuicUdpSocket {
+            io,
+            inner,
+            connected,
+        }))
+    }
+}
+
+/// 🔐 编号 67：自写的 QUIC 底层 UDP 套接字包装。
+///
+/// 与 `quinn::TokioRuntime::wrap_udp_socket` 唯一的差别在 `try_send`：
+/// **macOS / BSD 上，对已 `connect()` 的套接字改用不带地址的 `try_send`**。
+///
+/// 原因：隐藏的源过滤把套接字 `connect()` 到上游（见 `prepare_quic_socket`），而 macOS / BSD
+/// 对‘已连接的 UDP 套接字 + 带目的地址的 sendmsg’返回 EISCONN（errno 56），Linux / Windows 允许。
+/// quinn-udp 没有像本文件普通 UDP 分支那样的 `is_eisconn` 回退，还会把非 WouldBlock 的发送错误
+/// 记一条日志后当成 Ok 吞掉 → 报文悄悄丢失，上游完全发不出去。普通 UDP 那条路已经踩过同样的坑
+/// （见 `UdpSocket::poll_send_to` / `send_to` 里的 `is_eisconn`）。
+/// 已连接套接字不带地址发送时，目的端就是 connect 的那个对端，语义等价。
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+#[derive(Debug)]
+struct QuicUdpSocket {
+    io: Arc<tokio::net::UdpSocket>,
+    inner: quinn::udp::UdpSocketState,
+    /// 套接字是否已 `connect()` 到上游（connect 失败时是未连接，仍需带地址发送）
+    #[allow(dead_code)]
+    connected: bool,
+}
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+type QuicUdpWritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+struct QuicUdpPoller {
+    io: Arc<tokio::net::UdpSocket>,
+    writable: std::sync::Mutex<Option<QuicUdpWritableFuture>>,
+}
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+impl std::fmt::Debug for QuicUdpPoller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicUdpPoller")
+            .field("io", &self.io)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+impl quinn::UdpPoller for QuicUdpPoller {
+    fn poll_writable(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut writable = this.writable.lock().unwrap_or_else(|err| err.into_inner());
+        if writable.is_none() {
+            let io = Arc::clone(&this.io);
+            *writable = Some(Box::pin(async move { io.writable().await }));
+        }
+        let result = writable
+            .as_mut()
+            .expect("writable future initialized above")
+            .as_mut()
+            .poll(cx);
+        if result.is_ready() {
+            *writable = None;
+        }
+        result
+    }
+}
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+impl quinn::AsyncUdpSocket for QuicUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(QuicUdpPoller {
+            io: Arc::clone(&self.io),
+            writable: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        if self.connected {
+            // `io.try_send` 内部已经做 `try_io(Interest::WRITABLE, ...)`，直接不带地址发送。
+            return self.io.try_send(transmit.contents).map(|_| ());
+        }
+        self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.inner.send((&*self.io).into(), transmit)
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.io.poll_recv_ready(cx))?;
+            if let Ok(res) = self.io.try_io(tokio::io::Interest::READABLE, || {
+                self.inner.recv((&*self.io).into(), bufs, meta)
+            }) {
+                return Poll::Ready(Ok(res));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        quinn::udp::BATCH_SIZE
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
     }
 }
 
@@ -1201,22 +1335,47 @@ fn http_authority(server: &DnsUrl, server_name: &Arc<str>, port: u16) -> Arc<str
     match server.host() {
         // 域名：原样，不带端口（与 C 版一致）
         Host::Domain(_) => Arc::clone(server_name),
-        Host::Ipv4(_) | Host::Ipv6(_) => {
-            let ip = server_name;
-            let bracketed = matches!(server.host(), Host::Ipv6(_));
-
-            let base = if bracketed {
-                format!("[{ip}]")
-            } else {
-                ip.to_string()
-            };
-
+        // 🔐 编号 66：IP 主机头直接由地址本体拼（IPv6 恰好括一层括号），
+        // 不再拿 `server_name` 拼 —— 那个值可能被 `-host-name` 换成域名，也可能是带括号的原文，
+        // 两种都会拼出 `[[::1]]` 或 `[example.com]` 这类畸形主机头。
+        Host::Ipv4(ip) => {
             if port == 443 {
-                Arc::from(base.as_str())
+                Arc::from(ip.to_string().as_str())
             } else {
-                Arc::from(format!("{base}:{port}").as_str())
+                Arc::from(format!("{ip}:{port}").as_str())
             }
         }
+        Host::Ipv6(ip) => {
+            if port == 443 {
+                Arc::from(format!("[{ip}]").as_str())
+            } else {
+                Arc::from(format!("[{ip}]:{port}").as_str())
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dns-over-https"))]
+mod http_authority_tests {
+    use super::*;
+
+    #[test]
+    fn http_authority_for_ipv6_literal_has_single_brackets() {
+        use crate::dns_url::DnsUrl;
+        use std::str::FromStr;
+        let url = DnsUrl::from_str("https://[::1]/dns-query").unwrap();
+        let name = url.name();
+        assert_eq!(name.as_ref(), "::1");
+        assert_eq!(http_authority(&url, name, 443).as_ref(), "[::1]");
+        assert_eq!(http_authority(&url, name, 8443).as_ref(), "[::1]:8443");
+        // IPv4 与域名不变
+        let url = DnsUrl::from_str("https://1.1.1.1/dns-query").unwrap();
+        assert_eq!(http_authority(&url, url.name(), 443).as_ref(), "1.1.1.1");
+        let url = DnsUrl::from_str("https://doh.example.com/dns-query").unwrap();
+        assert_eq!(
+            http_authority(&url, url.name(), 443).as_ref(),
+            "doh.example.com"
+        );
     }
 }
 

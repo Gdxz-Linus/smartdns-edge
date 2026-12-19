@@ -96,6 +96,29 @@ mod tests {
         assert_eq!(srv.weight(), 2);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_srv_record_ttl_follows_local_ttl() {
+        let cfg = RuntimeConfig::builder()
+            .with("srv-record /_vlmcs._tcp/example.com,1688,1,2")
+            .with("local-ttl 77")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::mock(test_zone_middleware()).build(cfg);
+        let response = search_with_query(
+            &mock,
+            "_vlmcs._tcp",
+            RecordType::SRV,
+            DNSClass::IN,
+            "192.168.1.8:5300".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.answers()[0].ttl(),
+            77,
+            "SRV 本地应答必须跟 local-ttl"
+        );
+    }
+
     #[test]
     fn test_arpa() {
         let local_net = IpSet::new(vec![
@@ -116,6 +139,28 @@ mod tests {
         let net2 = name2.parse_arpa_name().unwrap();
 
         assert!(local_net.overlap(&net2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_local_ptr_ttl_follows_local_ttl() {
+        let cfg = RuntimeConfig::builder()
+            .with("local-ttl 88")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::mock(test_zone_middleware()).build(cfg);
+        let response = search_with_query(
+            &mock,
+            "smartdns.",
+            RecordType::PTR,
+            DNSClass::IN,
+            "192.168.1.8:5300".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.answers()[0].ttl(),
+            88,
+            "smartdns. PTR 必须跟 local-ttl"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

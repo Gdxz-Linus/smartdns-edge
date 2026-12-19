@@ -478,13 +478,17 @@ impl RuntimeConfig {
 
         #[cfg(feature = "mdns")]
         if self.mdns_lookup() {
-            use crate::libdns::proto::multicast::{MDNS_IPV4, MDNS_IPV6};
+            use crate::libdns::proto::multicast::MDNS_IPV4;
             // 🔐 Q11（顺带修一个静默失效的既有功能）：这里原来拼的是 `mdns://<地址>`，
             // 而我们的 URL 解析器**没有 `mdns` 这个协议** —— 解析失败后被下面的 `.ok()`
             // 悄悄丢掉，结果 `mdns-lookup` 配了也永远不起作用（连一句日志都没有）。
             // 正确写法是普通 `udp://` + 组播地址：连接层是靠"协议是 UDP 且地址是 mDNS 组播地址"
             // 认出 mDNS 的（见 `src/libdns/custom/connection_provider.rs` 的 UDP 分支）。
-            let mdns_servers = [*MDNS_IPV4, *MDNS_IPV6]
+            // 🔐 编号 5：只加 IPv4 的 mDNS 组播地址。连接层只有 IPv4 的 mDNS 分支
+            // （`connection_provider.rs` 里 `server_addr == *MDNS_IPV4` 才走 mDNS 专用连接）；
+            // 把 IPv6 的 `ff02::fb` 也放进来，它会落到普通 UDP 分支发不出去（链路本地组播需入组才能收），
+            // 成为一条必然失败的上游，每次查询还白等一轮超时。
+            let mdns_servers = [*MDNS_IPV4]
                 .into_iter()
                 .filter_map(|ip| {
                     let s = format!("udp://{ip}");
@@ -511,7 +515,7 @@ impl RuntimeConfig {
             builder = builder.with_ca_path(path.to_owned());
         }
         if let Some(file) = ca_file {
-            builder = builder.with_ca_path(file.to_owned());
+            builder = builder.with_ca_file(file.to_owned());
         }
         if let Some(subnet) = self.edns_client_subnet() {
             builder = builder.with_client_subnet(subnet);
@@ -585,16 +589,24 @@ pub mod signal {
     ///   通知已经"丢"了，也能补上。（这正是原实现漏掉的一步。）
     /// * 否则挂起等待；被唤醒后标志位必然已经是真（由 `request_shutdown` 设置）。
     ///
-    /// ⚠️ 这里刻意**不把 `notified()` 的 future 提前构造**：
-    /// `Notify::notified()` 只有在**首次被 poll** 时才注册到等待队列，
-    /// 因此"先查标志、再 await"的顺序是安全的 ——
-    /// 两者之间即使发生 `request_shutdown`，标志位检查也会兜住。
+    /// ⚠️ 正确做法是**先把等待器登记好**（`enable()`）再看标志——不能反过来，
+    /// 否则两者之间的通知会丢掉（`notify_waiters` 不保留许可）。
     pub async fn wait_for_shutdown() {
+        // 🔐 编号 6：「先看标志、再 await」之间仍有窗口：`notified()` 在首次被 poll 前
+        // 不会注册到等待队列，通知若落在这段窗口里就丢了（`notify_waiters` 不保留许可）。
+        // 改成先把等待器注册进去（`enable()`），再看标志；这样通知无论落在哪个时点都接得到：
+        //   · 登记前到达 → 登记后看标志已是 true，直接返回；
+        //   · 登记后到达 → 看标志为 true（或已收到通知），返回；
+        //   · await 期间到达 → 被唤醒。
+        let notified = SHUTDOWN_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         if is_terminating() {
             return;
         }
 
-        SHUTDOWN_NOTIFY.notified().await;
+        notified.await;
 
         // 被唤醒后标志位一定为真；这里再设一次是**幂等**的（`store` 写入相同的值），
         // 让"等待方自己"也能把状态固化下来（例如未来有别的唤醒来源时）。
@@ -728,6 +740,34 @@ pub mod signal {
 
             let waited = tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await;
             assert!(waited.is_ok(), "正在等待的任务应当被唤醒");
+        }
+
+        /// 🔐 编号 6：钉住修复所依赖的机制 —— `Notified::enable()` 登记后，
+        /// **还没开始 await** 时到达的 `notify_waiters()` 不会丢。
+        ///
+        /// 为什么不去模拟函数内部的窗口：那个窗口在 `wait_for_shutdown` 函数体之内
+        ///（"看标志" 与 `notified().await` 首次注册之间），外部测试无法在内部插点。
+        /// 但修复的正确性就建立在下面这个 tokio 语义上；一旦有人把它改回去
+        ///（比如删掉 `enable()`、退回"先看标志再 `notified().await`"），这条会立刻失败。
+        #[tokio::test]
+        #[allow(clippy::await_holding_lock)]
+        async fn enable_then_notify_waiters_does_not_lose_notification() {
+            let _guard = lock_and_reset();
+
+            let notified = SHUTDOWN_NOTIFY.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // 登记：此时已经能接收 notify_waiters
+
+            // 注意：这里还没有对 notified 做过任何 await / poll
+            SHUTDOWN_NOTIFY.notify_waiters();
+
+            // 现在才 poll 它：必须立刻完成，而不是挂起
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_secs(2), notified.as_mut()).await;
+            assert!(
+                waited.is_ok(),
+                "❌ 编号 6：enable() 登记后的通知被丢了（修复所依赖的 tokio 语义不成立）"
+            );
         }
 
         /// 🔐 幂等性：重复请求关机是安全的，且只有**第一次**返回 `true`。

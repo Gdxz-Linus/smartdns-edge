@@ -171,7 +171,16 @@ impl Drop for InflightGuard<'_> {
 }
 
 fn client_ipv4_for_arp(client_ip: IpAddr) -> Option<Ipv4Addr> {
-    match client_ip {
+    // 双栈监听下 IPv4 客户端的源地址是 `::ffff:a.b.c.d`（IPv4-mapped IPv6）——
+    // 先还原成纯 IPv4，否则 ARP 表里永远查不到这个地址，MAC 规则全部失效（编号 75/109）。
+    let ip = match client_ip {
+        IpAddr::V6(addr) => match addr.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => client_ip,
+        },
+        _ => client_ip,
+    };
+    match ip {
         IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
         _ => None,
     }
@@ -374,6 +383,10 @@ mod tests {
     fn test_client_ipv4_for_arp() {
         assert_eq!(
             client_ipv4_for_arp("192.168.1.10".parse().unwrap()),
+            Some("192.168.1.10".parse().unwrap())
+        );
+        assert_eq!(
+            client_ipv4_for_arp("::ffff:192.168.1.10".parse().unwrap()),
             Some("192.168.1.10".parse().unwrap())
         );
         assert_eq!(client_ipv4_for_arp("127.0.0.1".parse().unwrap()), None);

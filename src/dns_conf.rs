@@ -1149,6 +1149,16 @@ impl RuntimeConfig {
         &self.rule_groups
     }
 
+    /// 是否存在任何 CNAME 规则（顶层 `cname` 指令，或 `domain-rules ... -cname`）。
+    ///
+    /// 用于 `app.rs` 决定要不要挂 `DnsCNameMiddleware`：只认顶层 `cname` 时，
+    /// `domain-rules -cname` 的规则永远不会被消费（中间件压根没挂）。
+    pub fn has_cname_rules(&self) -> bool {
+        self.rule_groups.values().any(|g| {
+            !g.cnames.is_empty() || g.domain_rules.iter().any(|r| r.config.cname.is_some())
+        })
+    }
+
     /// 🔐 P2-5：检测"同一规则组同时配置 dns64 与 force-AAAA-SOA（或全局 force-AAAA-SOA
     /// 已开启）"的矛盾配置，打一条 WARN。
     ///
@@ -4432,6 +4442,26 @@ mod tests {
                 .last()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn has_cname_rules_sees_domain_rule_cname() {
+        // 只写 domain-rules -cname（不写顶层 cname）也要被判为「有 CNAME 规则」
+        let cfg = RuntimeConfig::builder()
+            .with("domain-rules /cname-only.example/ -cname target.example.")
+            .build()
+            .unwrap();
+        assert!(
+            cfg.has_cname_rules(),
+            "domain-rules -cname 也必须被 has_cname_rules 认到（否则 DnsCNameMiddleware 不挂）"
+        );
+
+        // 两边都不写 → false
+        let plain = RuntimeConfig::builder()
+            .with("server 223.5.5.5")
+            .build()
+            .unwrap();
+        assert!(!plain.has_cname_rules());
     }
 
     #[test]

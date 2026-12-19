@@ -90,15 +90,26 @@ impl App {
         .await
         .map_err(|e| anyhow::anyhow!("Background config reload task panicked: {}", e))??;
 
+        // 编号 74：先按新配置复查管理后台暴露（后台绑到非本机 + 没有口令 → 拒绝本次重载）。
+        if let Err(msg) = crate::api::check_exposure(new_cfg.binds(), new_cfg.api_token()) {
+            crate::log::error!(
+                "configuration reload rejected: {msg} (the running configuration is kept)"
+            );
+            anyhow::bail!("configuration reload rejected: {msg}");
+        }
+
         *self.cfg.write().await = new_cfg;
         // 🔐 13-⑥：热重载可能改了 `trusted-proxy`，管理后台的全局清单也要跟着更新 ——
         // 否则会出现"改了配置不生效"（而那正是本项目反复治理的一类问题）。
         crate::api::init_trusted_proxies(self.cfg.read().await.trusted_proxies());
         // 🔐 P2-9：热重载同样可能改了 `api-token` —— 口令轮换必须生效（原来 OnceLock
         // 只认第一次，旧口令继续有效、新口令不生效，必须重启进程）。
-        crate::api::set_configured_token(
-            self.cfg.read().await.api_token().map(ToString::to_string),
-        );
+        // 编号 74：新配置没有（或为空白）api-token 时撤销当前口令，否则照旧轮换。
+        let configured_token = self.cfg.read().await.api_token().map(ToString::to_string);
+        match configured_token.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => crate::api::set_configured_token(Some(t.to_string())),
+            _ => crate::api::revoke_configured_token(),
+        }
         // 🔐 P2-5：配置矛盾（同组 dns64 + force-AAAA-SOA）在加载期说破，改完配置告警自然消失。
         self.cfg.read().await.log_dns64_conflicts();
         self.cfg.read().await.log_ip_filter_conflicts();
@@ -1235,7 +1246,7 @@ fn build_middleware(
         // 挂在最外层也就覆盖了规则组 CNAME（`DnsCNameMiddleware`）产生的 CNAME。
         builder = builder.with(DnsForceNoCNameMiddleware);
 
-        if cfg.rule_groups().values().any(|x| !x.cnames.is_empty()) {
+        if cfg.has_cname_rules() {
             builder = builder.with(DnsCNameMiddleware);
         }
 
@@ -1258,15 +1269,16 @@ fn build_middleware(
             builder = builder.with(DnsHostsMiddleware::new());
         }
 
-        if cfg
-            .dnsmasq_lease_file()
-            .map(|x| x.is_file())
-            .unwrap_or_default()
-        {
-            builder = builder.with(DnsmasqMiddleware::new(
-                cfg.dnsmasq_lease_file().unwrap(),
-                cfg.domain().cloned(),
-            ));
+        if let Some(lease_file) = cfg.dnsmasq_lease_file() {
+            if !lease_file.is_file()
+                && crate::log::warn_once(&format!("dnsmasq-lease-missing:{}", lease_file.display()))
+            {
+                crate::log::warn!(
+                    "dnsmasq-lease-file `{}` does not exist yet: the lease middleware is still mounted and will pick the file up automatically once it appears (no restart needed); until then it passes every query through",
+                    lease_file.display()
+                );
+            }
+            builder = builder.with(DnsmasqMiddleware::new(lease_file, cfg.domain().cloned()));
         }
 
         builder = builder.with(DnsZoneMiddleware::new(arp_resolver.clone()));
@@ -1403,7 +1415,13 @@ impl
         // 而 ARP 表里只有**真实局域网地址**。拿一个"代理报来的公网地址"去查 ARP
         // 必然查不到，那会让所有 MAC 规则在挂代理的部署里静默失效 ——
         // 属于"配了不生效"，正是本项目反复治理的一类问题。
-        let arp_ip = req.src().ip();
+        let arp_ip = match req.src().ip() {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(v6),
+            },
+            other => other,
+        };
 
         let mut matched_group = None;
 

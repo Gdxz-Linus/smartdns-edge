@@ -186,10 +186,35 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsHostsMiddl
                 name.set_fqdn(!name.is_fqdn());
                 hosts.lookup_static_host(&Query::query(name, query.query_type()))
             }) {
+                // 编号 78：hosts 应答是本地生成，必须跟 local-ttl / rr-ttl-reply-max /
+                // max-reply-ip-num 同口径（原先直接拿 hickory 的 MAX_TTL=86400，三项都不生效）。
+                let ttl = crate::dns::local_reply_ttl(ctx);
+                let mut records = lookup.records().to_vec();
+
+                for record in records.iter_mut() {
+                    record.set_ttl(ttl);
+                }
+
+                // max-reply-ip-num：只截 A/AAAA 记录（与 AddressMiddleware 同口径）
+                if query.query_type().is_ip_addr()
+                    && let Some(mut max_reply_ip_num) = ctx.max_reply_ip_num()
+                    && max_reply_ip_num > 0
+                {
+                    records.retain(|record| {
+                        if matches!(record.data(), RData::A(_) | RData::AAAA(_)) {
+                            if max_reply_ip_num == 0 {
+                                return false;
+                            }
+                            max_reply_ip_num -= 1;
+                        }
+                        true
+                    });
+                }
+
                 return Ok(DnsResponse::new_with_deadline(
                     query.clone(),
-                    lookup.records().to_vec(),
-                    lookup.valid_until(),
+                    records,
+                    Instant::now() + Duration::from_secs(ttl as u64),
                 ));
             }
         }
@@ -422,6 +447,35 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ip_addrs, vec![IpAddr::from_str("2.2.2.2").unwrap()]);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hosts_reply_ttl_follows_local_ttl_and_reply_max() -> anyhow::Result<()> {
+        let cfg = RuntimeConfig::builder()
+            .with("hosts-file ./tests/test_data/hosts/a*.hosts")
+            .with("local-ttl 60")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::mock(DnsHostsMiddleware::new()).build(cfg);
+        let lookup = mock.lookup("hi.a1", RecordType::A).await?;
+        assert!(
+            lookup.records().iter().all(|r| r.ttl() == 60),
+            "hosts 应答 TTL 必须跟 local-ttl"
+        );
+
+        let cfg = RuntimeConfig::builder()
+            .with("hosts-file ./tests/test_data/hosts/a*.hosts")
+            .with("local-ttl 60")
+            .with("rr-ttl-reply-max 30")
+            .build()
+            .unwrap();
+        let mock = DnsMockMiddleware::mock(DnsHostsMiddleware::new()).build(cfg);
+        let lookup = mock.lookup("hi.a1", RecordType::A).await?;
+        assert!(
+            lookup.records().iter().all(|r| r.ttl() == 30),
+            "hosts 应答 TTL 必须受 rr-ttl-reply-max 压上限"
+        );
         Ok(())
     }
 

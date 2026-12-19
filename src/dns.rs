@@ -55,15 +55,15 @@ impl DnsContext {
 
         let domain_rule = cfg.find_domain_rule(name, group_name);
 
-        let no_cache = domain_rule.get(|n| n.no_cache).unwrap_or_default();
-
         DnsContext {
             cfg,
             server_opts,
             domain_rule,
             fastest_speed: Default::default(),
             source: Default::default(),
-            no_cache,
+            // 构造时不再快照：规则组可能在 `ClientRuleMiddleware` 里被换掉，
+            // 逐次读取 `ctx.no_cache()` 才是当前值（编号 76）。
+            no_cache: false,
             extra_cache_records: Vec::new(), // 🌟 初始化空货厢
         }
     }
@@ -83,6 +83,15 @@ impl DnsContext {
     /// 这条假设不再成立。
     pub fn effective_rule_group(&self) -> &str {
         self.server_opts.rule_group.as_deref().unwrap_or_default()
+    }
+
+    /// 本条查询是否不进缓存。
+    ///
+    /// 两来源：`self.no_cache`（本机 nameserver 应答等强制标记）与**当前** `domain_rule`
+    /// 的 `-no-cache`。必须每次现取——`ClientRuleMiddleware` 命中后会换掉
+    /// `ctx.domain_rule`，构造时的快照会读到旧值（编号 76）。
+    pub fn no_cache(&self) -> bool {
+        self.no_cache || self.domain_rule.get(|n| n.no_cache).unwrap_or_default()
     }
 
     /// 🔐 `force-no-CNAME` 的**生效值**，优先级：bind 级 > 组级 > 全局。
@@ -282,6 +291,15 @@ impl DnsContext {
         }
 
         "default"
+    }
+}
+
+/// 本地应答（hosts / zone / PTR 等本地生成）的生效 TTL：`local-ttl` 定值，再受 `rr-ttl-reply-max` 压上限。
+pub fn local_reply_ttl(ctx: &DnsContext) -> u32 {
+    let base = ctx.local_ttl() as u32;
+    match ctx.rr_ttl_reply_max() {
+        Some(max) => base.min(max as u32),
+        None => base,
     }
 }
 
@@ -1516,5 +1534,37 @@ mod bing2c_wiring_tests {
                 cfg.dualstack_ip_selection,
             );
         assert!(enabled_default, "默认组应当保持开启");
+    }
+}
+
+#[cfg(test)]
+mod no_cache_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn no_cache_reads_current_domain_rule() {
+        let cfg = std::sync::Arc::new(
+            RuntimeConfig::builder()
+                .with("server 223.5.5.5")
+                .with("domain-rules /nocache.example/ -no-cache")
+                .build()
+                .unwrap(),
+        );
+        let name = Name::from_ascii("www.nocache.example.").unwrap();
+        let ctx = DnsContext::new(&name, cfg.clone(), ServerOpts::default());
+        assert!(
+            ctx.no_cache(),
+            "domain-rules -no-cache 必须走 ctx.no_cache() 生效"
+        );
+
+        // 模拟 ClientRuleMiddleware 命中后换掉 domain_rule：必须按当前规则现取，不能读旧快照
+        let other_name = Name::from_ascii("www.example.org.").unwrap();
+        let mut other = DnsContext::new(&other_name, cfg, ServerOpts::default());
+        assert!(!other.no_cache(), "没有 -no-cache 规则的域名不得误判");
+        other.domain_rule = ctx.domain_rule.clone();
+        assert!(
+            other.no_cache(),
+            "替换 domain_rule 后必须按新规则判断（不能沿用构造时的旧快照）"
+        );
     }
 }

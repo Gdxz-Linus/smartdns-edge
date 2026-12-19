@@ -377,7 +377,7 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
         };
 
         // 🌟 核心拦截：即使是不走缓存的请求，也必须拦下来展平后再发给客户端！
-        if ctx.server_opts.no_cache() || ctx.no_cache {
+        if ctx.server_opts.no_cache() || ctx.no_cache() {
             let res = next.run(ctx, req).await;
             return match res {
                 Ok(mut lookup) => {
@@ -590,7 +590,7 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsCacheMiddl
                 // 🌟 主响应展平
                 flatten_cname(&mut lookup, &cache_key.query);
 
-                if !ctx.no_cache {
+                if !ctx.no_cache() {
                     // 🚫 截断包（TC=1）不入缓存：它只是"答案太大装不下"的半成品，一旦入库就会在整个
                     // TTL 内把所有客户端都喂成残缺结果，而且不会自我纠正（P1-5）。
                     if lookup.truncated() {

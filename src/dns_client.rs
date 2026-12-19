@@ -765,6 +765,10 @@ mod name_server {
                     .unwrap_or_default(),
             );
 
+            // 上游方向默认带 EDNS（声明 4096 载荷）。NameServerOpts::new 用的是 bootstrap / 系统网的
+            // ResolverOpts（edns0 默认 false），不在这里打开，普通查询的 OPT 永远不会发出去。
+            options.resolver_opts.edns0 = true;
+
             if let Some(tls_config) = tls_config.as_deref() {
                 options.resolver_opts.tls_config = tls_config.clone();
             }
@@ -1185,6 +1189,26 @@ mod name_server {
                 "set_query_class 后报文类别必须是用户指定的值"
             );
         }
+
+        #[test]
+        fn edns_is_sent_with_max_payload_4096_when_use_edns_is_true() {
+            let mut request_options = DnsRequestOptions::default();
+            request_options.use_edns = true;
+            let msg = build_message(
+                query_of(RecordType::A),
+                request_options,
+                None,
+                false,
+                None,
+                false,
+            );
+            let edns = msg
+                .extensions()
+                .as_ref()
+                .expect("use_edns=true 时必须带 OPT 记录");
+            assert_eq!(edns.max_payload(), MAX_PAYLOAD_LEN);
+            assert_eq!(MAX_PAYLOAD_LEN, 4096);
+        }
     }
 }
 
@@ -1344,15 +1368,11 @@ mod bootstrap {
                         let min_ttl = lookup.min_ttl().unwrap_or(60);
                         let valid_until = Instant::now() + Duration::from_secs(min_ttl as u64);
 
+                        // 缓存键必须与 `local_lookup` 的查询键同形：那边直接用传入的 name，
+                        // 这里若强行 set_fqdn(true)，Name::eq 会因 is_fqdn 不同而判不等，
+                        // 非 FQDN 的域名将永远查不中缓存。
                         self.ip_store.write().await.insert(
-                            Query::query(
-                                {
-                                    let mut name = name.clone();
-                                    name.set_fqdn(true);
-                                    name
-                                },
-                                record_type,
-                            ),
+                            Query::query(name.clone(), record_type),
                             (valid_until, records.into()),
                         );
                     }
@@ -1939,5 +1959,69 @@ mod tests {
         )
         .expect("应当退回截断包");
         assert!(got.truncated(), "退回应答应保留 TC 位，客户端据此改走 TCP");
+    }
+
+    #[test]
+    fn bootstrap_cache_key_matches_query_key_for_same_name() {
+        for raw in ["dns.alidns.com", "dns.alidns.com."] {
+            let name = Name::from_utf8(raw).unwrap();
+            // 写入键（改后 = Query::query(name.clone(), record_type)）与查询键同形，必须相等
+            let write_key = Query::query(name.clone(), RecordType::A);
+            let query_key = Query::query(name.clone(), RecordType::A);
+            assert_eq!(write_key, query_key, "写入与查询的键必须相等（raw={raw}）");
+        }
+        let bare = Name::from_utf8("dns.alidns.com").unwrap();
+        let mut dotted = bare.clone();
+        dotted.set_fqdn(true);
+        assert_ne!(
+            Query::query(bare, RecordType::A),
+            Query::query(dotted, RecordType::A),
+            "is_fqdn 不同的 Name 不相等，所以读写必须同形"
+        );
+    }
+
+    struct BootstrapCacheStubResolver {
+        resolver_opts: ResolverOpts,
+    }
+
+    #[async_trait::async_trait]
+    impl GenericResolver for BootstrapCacheStubResolver {
+        fn options(&self) -> &ResolverOpts {
+            &self.resolver_opts
+        }
+
+        async fn lookup<N: IntoName + Send, O: Into<LookupOptions> + Send + Clone>(
+            &self,
+            name: N,
+            options: O,
+        ) -> Result<DnsResponse, LookupError> {
+            let name = name.into_name()?;
+            let options: LookupOptions = options.into();
+            let record = Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A("192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap().into()),
+            );
+            Ok(DnsResponse::new_with_max_ttl(
+                Query::query(name, options.record_type),
+                vec![record],
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_cache_hits_for_non_fqdn_name() {
+        let resolver = BootstrapResolver::new(Arc::new(BootstrapCacheStubResolver {
+            resolver_opts: ResolverOpts::default(),
+        }));
+        let name = Name::from_utf8("dns.alidns.com").unwrap();
+        assert!(!name.is_fqdn(), "测试名称必须是非 FQDN");
+
+        GenericResolver::lookup(&resolver, name.clone(), LookupOptions::default())
+            .await
+            .expect("stub lookup 应返回 A 记录");
+
+        let hit = resolver.local_lookup(name, RecordType::A).await;
+        assert!(hit.is_some(), "非 FQDN 名称写入后应命中缓存");
     }
 }
