@@ -16,6 +16,7 @@ use core::str::FromStr;
 use core::task::{Context, Poll};
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::future::{FutureExt, TryFutureExt};
@@ -29,7 +30,7 @@ use tokio::time::{error, timeout};
 use tokio_rustls::{client::TlsStream as TokioTlsClientStream, TlsConnector};
 use tracing::{debug, warn};
 
-use crate::error::ProtoError;
+use crate::error::{ProtoError, ProtoErrorKind};
 use crate::http::Version;
 use crate::runtime::iocompat::AsyncIoStdAsTokio;
 use crate::runtime::RuntimeProvider;
@@ -56,6 +57,7 @@ pub struct HttpsClientStream {
     query_path: Arc<str>,
     name_server: SocketAddr,
     h2: SendRequest<Bytes>,
+    timeout: Duration,
     is_shutdown: bool,
 }
 
@@ -279,12 +281,21 @@ impl DnsRequestSender for HttpsClientStream {
             Err(err) => return err.into(),
         };
 
-        Box::pin(Self::inner_send(
-            self.h2.clone(),
-            Bytes::from(bytes),
-            Arc::clone(&self.name_server_name),
-            Arc::clone(&self.query_path),
-        ))
+        // 🔐 编号 151：与 UDP/TCP/TLS 对齐，给请求-响应加超时。
+        // 原来直接 Box::pin(inner_send(...))，上游不回话就永久挂起。
+        let timeout = self.timeout;
+        let h2 = self.h2.clone();
+        let bytes = Bytes::from(bytes);
+        let name_server_name = Arc::clone(&self.name_server_name);
+        let query_path = Arc::clone(&self.query_path);
+        Box::pin(async move {
+            tokio::time::timeout(
+                timeout,
+                Self::inner_send(h2, bytes, name_server_name, query_path),
+            )
+            .await
+            .unwrap_or_else(|_| Err(ProtoError::from(ProtoErrorKind::Timeout)))
+        })
         .into()
     }
 
@@ -367,6 +378,7 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
             // 这条 builder 通路不单独指定请求头 Host（与 SNI 同名）；
             // 需要单独指定的入口是智能 DNS 自己的 provider（用 `HttpsClientConnect::new`）。
             http_host: None,
+            timeout: CONNECT_TIMEOUT,
         };
 
         let connect = self.provider.connect_tcp(name_server, self.bind_addr, None);
@@ -392,6 +404,7 @@ impl<S: DnsTcpStream> HttpsClientConnect<S> {
         server_name: Arc<str>,
         path: Arc<str>,
         http_host: Option<Arc<str>>,
+        timeout: Duration,
     ) -> Self
     where
         S: DnsTcpStream,
@@ -410,6 +423,7 @@ impl<S: DnsTcpStream> HttpsClientConnect<S> {
             server_name,
             path,
             http_host,
+            timeout,
         };
 
         Self(HttpsClientConnectState::TcpConnecting {
@@ -441,6 +455,7 @@ struct TlsConfig {
     /// 有时需要另指一个（反代、按 Host 分流的网关）。C 版也是两个独立字段
     /// （`-host-name` 管 SNI、`-http-host` 管请求头）。`None` = 与 `server_name` 一致（原行为）。
     http_host: Option<Arc<str>>,
+    timeout: Duration,
 }
 
 #[allow(clippy::type_complexity)]
@@ -468,6 +483,7 @@ where
         name_server_name: Arc<str>,
         name_server: SocketAddr,
         query_path: Arc<str>,
+        timeout: Duration,
     },
     H2Handshake {
         handshake: Pin<
@@ -486,6 +502,7 @@ where
         name_server_name: Arc<str>,
         name_server: SocketAddr,
         query_path: Arc<str>,
+        timeout: Duration,
     },
     Connected(Option<HttpsClientStream>),
     Errored(Option<ProtoError>),
@@ -511,6 +528,7 @@ where
                     let tls = tls
                         .take()
                         .expect("programming error, tls should not be None here");
+                    let request_timeout = tls.timeout;
                     // 🔐 Q15：请求里的 Host 可以用 `-http-host` 单独指定；没配就与 SNI 名字一致
                     let name_server_name = tls
                         .http_host
@@ -528,6 +546,7 @@ where
                                     .connect(dns_name.to_owned(), AsyncIoStdAsTokio(tcp)),
                             )),
                             query_path,
+                            timeout: request_timeout,
                         },
                         Err(_) => Self::Errored(Some(ProtoError::from(format!(
                             "bad dns_name: {}",
@@ -539,6 +558,7 @@ where
                     name_server_name,
                     name_server,
                     query_path,
+                    timeout: request_timeout,
                     tls,
                 } => {
                     let Ok(res) = ready!(tls.poll_unpin(cx)) else {
@@ -557,6 +577,7 @@ where
                         name_server_name: Arc::clone(name_server_name),
                         name_server: *name_server,
                         query_path: Arc::clone(query_path),
+                        timeout: *request_timeout,
                         handshake: Box::pin(handshake),
                     }
                 }
@@ -564,6 +585,7 @@ where
                     name_server_name,
                     name_server,
                     query_path,
+                    timeout: request_timeout,
                     handshake,
                 } => {
                     let (send_request, connection) = ready!(handshake
@@ -583,6 +605,7 @@ where
                         name_server: *name_server,
                         query_path: Arc::clone(query_path),
                         h2: send_request,
+                        timeout: *request_timeout,
                         is_shutdown: false,
                     }))
                 }
@@ -847,5 +870,70 @@ mod body_limit_tests {
         assert!(!body_exceeds_limit(0));
         assert!(!body_exceeds_limit(MAX_DNS_MESSAGE));
         assert!(body_exceeds_limit(MAX_DNS_MESSAGE + 1));
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use crate::op::{Message, Query};
+    use crate::rr::{Name, RecordType};
+    use crate::xfer::{DnsRequestOptions, FirstAnswer};
+
+    /// 🔐 编号 151：h2 请求超时必须由连接自身触发。
+    ///
+    /// 服务端收到请求后永不回响应（内存双工，不经过网络）。把超时设成 200ms：
+    /// 连接自己应在这之后返回 `Timeout`，而不是无限挂起（修复前 `send_message`
+    /// 直接 `Box::pin(inner_send(...))`，没有超时）。
+    #[tokio::test]
+    async fn h2_request_times_out_when_server_never_responds() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (send_request, client_conn) = h2::client::handshake(client_io)
+            .await
+            .expect("h2 client handshake");
+        tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+        tokio::spawn(async move {
+            let mut conn = match h2::server::handshake(server_io).await {
+                Ok(conn) => conn,
+                Err(_) => return,
+            };
+            if let Some(Ok(_request)) = conn.accept().await {
+                // 收到请求但永不回响应（黑洞）
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let mut stream = HttpsClientStream {
+            name_server_name: Arc::from("example.invalid"),
+            query_path: Arc::from("/dns-query"),
+            name_server: "127.0.0.1:1".parse().unwrap(),
+            h2: send_request,
+            timeout: Duration::from_millis(200),
+            is_shutdown: false,
+        };
+
+        let mut msg = Message::query();
+        msg.add_query(Query::query(
+            Name::from_str("example.invalid.").unwrap(),
+            RecordType::A,
+        ));
+        let request = DnsRequest::new(msg, DnsRequestOptions::default());
+
+        let started = std::time::Instant::now();
+        let result = stream.send_message(request).first_answer().await;
+        let elapsed = started.elapsed();
+
+        let err = result.expect_err("服务端不回话，必须返回超时错误");
+        assert!(
+            matches!(err.kind(), ProtoErrorKind::Timeout),
+            "应报 Timeout，实际: {:?}",
+            err.kind()
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "超时应在连接自身触发（约 200ms），实际耗时 {elapsed:?}"
+        );
     }
 }

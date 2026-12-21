@@ -584,6 +584,10 @@ impl Rollback {
         let Self { offset, pointers } = self;
         encoder.set_offset(offset);
         encoder.name_pointers.truncate(pointers);
+        // 🔐 编号 117：回滚必须把底层缓冲区一起截到回滚点。
+        // 原来只退写指针不截缓冲区，被丢弃记录的字节留在尾部；to_vec 返回整块 buffer、
+        // 而 TCP/DoT/DoQ 的长度前缀用的是缓冲区长度 → 长度与内容对不上。
+        encoder.buffer.truncate(offset);
     }
 }
 

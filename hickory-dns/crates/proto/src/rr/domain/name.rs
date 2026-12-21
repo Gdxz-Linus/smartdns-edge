@@ -10,7 +10,6 @@
 #[cfg(feature = "serde")]
 use alloc::string::ToString;
 use alloc::{string::String, vec::Vec};
-use core::char;
 use core::cmp::{Ordering, PartialEq};
 use core::fmt::{self, Write};
 use core::hash::{Hash, Hasher};
@@ -587,7 +586,8 @@ impl Name {
 
     fn from_encoded_str<E: LabelEnc>(local: &str, origin: Option<&Self>) -> ProtoResult<Self> {
         let mut name = Self::new();
-        let mut label = String::new();
+        let mut label: Vec<u8> = Vec::new();
+        let mut escaped = false;
 
         let mut state = ParseState::Label;
 
@@ -603,11 +603,20 @@ impl Name {
             match state {
                 ParseState::Label => match ch {
                     '.' => {
-                        name = name.append_label(E::to_label(&label)?)?;
+                        let chunk = if escaped {
+                            Label::from_raw_bytes(&label)?
+                        } else {
+                            E::to_label(core::str::from_utf8(&label)?)?
+                        };
+                        name = name.append_label(chunk)?;
                         label.clear();
+                        escaped = false;
                     }
                     '\\' => state = ParseState::Escape1,
-                    ch if !ch.is_control() && !ch.is_whitespace() => label.push(ch),
+                    ch if !ch.is_control() && !ch.is_whitespace() => {
+                        let mut buf = [0u8; 4];
+                        label.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
                     _ => return Err(format!("unrecognized char: {ch}").into()),
                 },
                 ParseState::Escape1 => {
@@ -620,7 +629,9 @@ impl Name {
                         );
                     } else {
                         // it's a single escaped char
-                        label.push(ch);
+                        escaped = true;
+                        let mut buf = [0u8; 4];
+                        label.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         state = ParseState::Label;
                     }
                 }
@@ -647,9 +658,8 @@ impl Name {
                                 "escaped value out of range: {val}"
                             )));
                         }
-                        let new: char = char::from_u32(val)
-                            .ok_or_else(|| ProtoError::from(format!("illegal char: {ch}")))?;
-                        label.push(new);
+                        escaped = true;
+                        label.push(val as u8);
                         state = ParseState::Label;
                     } else {
                         return Err(format!("unrecognized char: {ch}").into());
@@ -659,7 +669,12 @@ impl Name {
         }
 
         if !label.is_empty() {
-            name = name.append_label(E::to_label(&label)?)?;
+            let chunk = if escaped {
+                Label::from_raw_bytes(&label)?
+            } else {
+                E::to_label(core::str::from_utf8(&label)?)?
+            };
+            name = name.append_label(chunk)?;
         }
 
         // Check if the last character processed was an unescaped `.`
@@ -2409,6 +2424,31 @@ mod tests {
             "aa",
             "\\097 十进制解码 = 97 = 'a'，与前缀 'a' 拼为 aa"
         );
+    }
+
+    #[test]
+    fn escape_decimal_any_octet_roundtrips() {
+        // 178：\000-\255 任意字节都能解析，且 to_ascii 输出能读回
+        for s in [
+            "a\\000b.example.",
+            "a\\127b.example.",
+            "a\\128b.example.",
+            "a\\255b.example.",
+        ] {
+            let n = Name::from_ascii(s).unwrap_or_else(|e| panic!("应能解析 {s}: {e}"));
+            let ascii = n.to_ascii();
+            let n2 = Name::from_ascii(&ascii)
+                .unwrap_or_else(|e| panic!("to_ascii 输出应能读回 {ascii}: {e}"));
+            assert_eq!(
+                n.iter().next().unwrap(),
+                n2.iter().next().unwrap(),
+                "字节应闭合 {s} -> {ascii}"
+            );
+        }
+        // 既有的普通写法与 \999 报错仍成立
+        assert!(Name::from_ascii("a\\077.example.").is_ok());
+        assert!(Name::from_ascii("a\\999.example.").is_err());
+        assert!(Name::from_utf8("中文.example.").is_ok());
     }
 
     #[test]

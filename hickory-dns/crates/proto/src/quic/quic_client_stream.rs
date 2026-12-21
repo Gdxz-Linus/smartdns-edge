@@ -12,7 +12,7 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, time::Duration};
 
 use futures_util::{future::FutureExt, stream::Stream};
 use quinn::{
@@ -21,7 +21,7 @@ use quinn::{
 use tokio::time::timeout;
 
 use crate::{
-    error::ProtoError,
+    error::{ProtoError, ProtoErrorKind},
     quic::quic_stream::{DoqErrorCode, QuicStream},
     rustls::client_config,
     udp::UdpSocket,
@@ -37,6 +37,7 @@ pub struct QuicClientStream {
     quic_connection: Connection,
     server_name: Arc<str>,
     name_server: SocketAddr,
+    timeout: Duration,
     is_shutdown: bool,
 }
 
@@ -164,7 +165,16 @@ impl DnsRequestSender for QuicClientStream {
             return ProtoError::from("can not send messages after stream is shutdown").into();
         }
 
-        Box::pin(Self::inner_send(self.quic_connection.clone(), request)).into()
+        // 🔐 编号 151：与 UDP/TCP/TLS 对齐，给请求-响应加超时。
+        // 原来直接 Box::pin(inner_send(...))，上游不回话就永久挂起。
+        let timeout = self.timeout;
+        let quic_connection = self.quic_connection.clone();
+        Box::pin(async move {
+            tokio::time::timeout(timeout, Self::inner_send(quic_connection, request))
+                .await
+                .unwrap_or_else(|_| Err(ProtoError::from(ProtoErrorKind::Timeout)))
+        })
+        .into()
     }
 
     fn shutdown(&mut self) {
@@ -196,6 +206,7 @@ pub struct QuicClientStreamBuilder {
     crypto_config: Option<rustls::ClientConfig>,
     transport_config: Arc<TransportConfig>,
     bind_addr: Option<SocketAddr>,
+    timeout: Option<Duration>,
 }
 
 impl QuicClientStreamBuilder {
@@ -208,6 +219,12 @@ impl QuicClientStreamBuilder {
     /// Sets the address to connect from.
     pub fn bind_addr(mut self, bind_addr: SocketAddr) -> Self {
         self.bind_addr = Some(bind_addr);
+        self
+    }
+
+    /// 🔐 编号 151：请求超时（不设默认 5 秒）
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -292,6 +309,7 @@ impl QuicClientStreamBuilder {
             quic_connection,
             server_name,
             name_server,
+            timeout: self.timeout.unwrap_or(Duration::from_secs(5)),
             is_shutdown: false,
         })
     }
@@ -349,6 +367,7 @@ impl Default for QuicClientStreamBuilder {
             crypto_config: None,
             transport_config: Arc::new(transport_config),
             bind_addr: None,
+            timeout: None,
         }
     }
 }

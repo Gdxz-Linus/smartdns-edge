@@ -753,11 +753,15 @@ impl Message {
         //  will need to update the header for truncation and the lengths if we send less than the
         //  full response. This needs to conform with the EDNS settings of the server...
         let mut buffer = Vec::with_capacity(512);
+        let offset;
         {
             let mut encoder = BinEncoder::new(&mut buffer);
             self.emit(&mut encoder)?;
+            offset = encoder.offset();
         }
 
+        // 🔐 编号 117：返回前按写指针截断（即使将来别处回滚没截，这里也是最后一道）。
+        buffer.truncate(offset);
         Ok(buffer)
     }
 
@@ -1069,21 +1073,44 @@ impl<'r> BinDecodable<'r> for Message {
         // TODO: return just header, and in the case of the rest of message getting an error.
         //  this could improve error detection while decoding.
 
+        // 🔐 编号 116：头读出之后的任何解析失败都包成带 header 的 FormError，
+        // 让入站畸形请求能命中 src/app.rs:1131 的 FORMERR 应答分支（RFC 1035 §4.1.1）。
+        let form_error = |header: Header, error: ProtoError| -> ProtoError {
+            ProtoErrorKind::FormError {
+                header,
+                error: Box::new(error),
+            }
+            .into()
+        };
+
         // get the questions
         // 🔐 编号 31：count 来自报文头声明（对端可控，u16 最大 65535）。Query 实测 96 字节，
         // 按声明预分配会让一个 12 字节的畸形报文触发约 6 MB 的一次性分配。容量钳在 8，
         // 随实际数据增长（与 read_records 的 R-P2-8 修复同口径）。
         let count = header.query_count() as usize;
-        let queries = Self::read_queries(decoder, count)?;
+        let queries = match Self::read_queries(decoder, count) {
+            Ok(queries) => queries,
+            Err(error) => return Err(form_error(header, error)),
+        };
 
         // get all counts before header moves
         let answer_count = header.answer_count() as usize;
         let authority_count = header.authority_count() as usize;
         let additional_count = header.additional_count() as usize;
 
-        let (answers, _, _) = Self::read_records(decoder, answer_count, false)?;
-        let (authorities, _, _) = Self::read_records(decoder, authority_count, false)?;
-        let (additionals, edns, signature) = Self::read_records(decoder, additional_count, true)?;
+        let (answers, _, _) = match Self::read_records(decoder, answer_count, false) {
+            Ok(records) => records,
+            Err(error) => return Err(form_error(header, error)),
+        };
+        let (authorities, _, _) = match Self::read_records(decoder, authority_count, false) {
+            Ok(records) => records,
+            Err(error) => return Err(form_error(header, error)),
+        };
+        let (additionals, edns, signature) =
+            match Self::read_records(decoder, additional_count, true) {
+                Ok(records) => records,
+                Err(error) => return Err(form_error(header, error)),
+            };
 
         // need to grab error code from EDNS (which might have a higher value)
         if let Some(edns) = &edns {
@@ -1214,6 +1241,58 @@ mod tests {
         assert_eq!(parsed.queries()[0].name().to_ascii(), "example.com.");
         assert_eq!(parsed.queries()[0].query_type(), RecordType::A);
         assert_eq!(parsed.queries()[0].query_class(), crate::rr::DNSClass::IN);
+    }
+
+    #[test]
+    fn malformed_record_wraps_as_form_error_with_header() {
+        // 头声明 1 条答案但答案段只有垃圾 → 解析失败且错误是带 header 的 FormError
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x12, 0x34]); // id
+        bytes.extend_from_slice(&[0x81, 0x80]); // flags response
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // qd
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // an=1
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&0u16.to_be_bytes());
+        bytes.extend_from_slice(&[0xFF, 0xFF]); // 垃圾
+        let err = Message::from_vec(&bytes).expect_err("畸形报文必须报错");
+        let (header, _) = err
+            .kind()
+            .as_form_error()
+            .unwrap_or_else(|| panic!("错误应包装成 FormError，实际 {:?}", err.kind()));
+        assert_eq!(header.id(), 0x1234, "FormError 必须带上原报文头");
+    }
+
+    #[test]
+    fn to_vec_truncates_after_rollback() {
+        use crate::rr::rdata::TXT;
+
+        // 500 条 200 字节 TXT 超过 65535 上限，触发截断回滚；输出长度必须等于写指针。
+        let mut msg = Message::query();
+        msg.add_query(Query::query(
+            Name::from_ascii("big.test.").unwrap(),
+            RecordType::TXT,
+        ));
+        for _ in 0..500 {
+            msg.add_answer(Record::from_rdata(
+                Name::from_ascii("big.test.").unwrap(),
+                60,
+                RData::TXT(TXT::new(vec!["x".repeat(200)])),
+            ));
+        }
+        let bytes = msg.to_vec().unwrap();
+        assert!(
+            bytes.len() <= 65535,
+            "输出不得超过 DNS 报文上限，实际 {}",
+            bytes.len()
+        );
+        // 重新解析回来再序列化，长度稳定（不会因为尾部残渣变大）
+        let parsed = Message::from_vec(&bytes).expect("截断后的报文必须可解析");
+        let again = parsed.to_vec().unwrap();
+        assert_eq!(
+            bytes.len(),
+            again.len(),
+            "重复序列化长度应稳定（尾部无回滚残渣）"
+        );
     }
 
     #[test]

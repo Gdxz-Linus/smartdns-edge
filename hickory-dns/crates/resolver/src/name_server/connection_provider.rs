@@ -220,6 +220,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                     server_name.clone(),
                     path.clone(),
                     None,
+                    options.timeout,
                 )))
             }
             #[cfg(feature = "__quic")]
@@ -231,6 +232,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
 
                 Connecting::Quic(DnsExchange::connect(
                     QuicClientStream::builder()
+                        .timeout(options.timeout)
                         .crypto_config(options.tls_config.clone())
                         .build_with_future(
                             binder.bind_quic(bind_addr, remote_addr)?,
@@ -255,6 +257,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
 
                 Connecting::H3(DnsExchange::connect(
                     H3ClientStream::builder()
+                        .timeout(options.timeout)
                         .crypto_config(options.tls_config.clone())
                         .disable_grease(*disable_grease)
                         .build_with_future(

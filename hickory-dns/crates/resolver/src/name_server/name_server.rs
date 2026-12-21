@@ -136,6 +136,8 @@ struct NameServerState<P: ConnectionProvider> {
     config: ConnectionConfig,
     options: Arc<ResolverOpts>,
     client: AsyncMutex<Option<P::Conn>>,
+    /// 🔐 编号 168：建连锁。只保证同一时刻只有一个在建连；建连本身**不持 client 锁**。
+    connecting: AsyncMutex<()>,
     status: AtomicU8,
     stats: NameServerStats,
     trust_negative_responses: bool,
@@ -155,6 +157,7 @@ impl<P: ConnectionProvider> NameServerState<P> {
             config,
             options,
             client: AsyncMutex::new(client),
+            connecting: AsyncMutex::new(()),
             status: AtomicU8::new(Status::Init.into()),
             stats: NameServerStats::default(),
             trust_negative_responses: server_config.trust_negative_responses,
@@ -200,34 +203,69 @@ impl<P: ConnectionProvider> NameServerState<P> {
         }
     }
 
-    /// This will return a mutable client to allows for sending messages.
+    /// 🔐 编号 167/168：拿连接（必要时建连）。
     ///
-    /// If the connection is in a failed state, then this will establish a new connection
+    /// 锁结构：`client` 锁只护「读/写 Option<P::Conn>」那一瞬；`connecting` 锁只保证同一时刻
+    /// 只有一个在建连。**建连（TCP+TLS 握手，最长 options.timeout）不持 client 锁**，
+    /// 所以同一台上游的并发查询不会互相串行阻塞。
+    /// 顺序关键：进建连锁后先 `*client = None` 再 `set_status(Init)` —— 否则拆锁后会露出
+    /// 「Init + 旧连接还在」的中间态，并发查询会拿到已坏的旧连接。
     async fn connected_mut_client(&self) -> Result<P::Conn, ProtoError> {
-        let mut client = self.client.lock().await;
-
-        // if this is in a failure state
-        if self.status() == Status::Failed || client.is_none() {
-            debug!("reconnecting: {:?}", self.config);
-
-            self.set_status(Status::Init);
-
-            let new_client = Box::pin(self.connection_provider.new_connection(
-                self.ip,
-                &self.config,
-                &self.options,
-            )?)
-            .await?;
-
-            // establish a new connection
-            *client = Some(new_client);
-        } else {
-            debug!("existing connection: {:?}", self.config);
+        // 快路径：状态正常且已有连接 → 直接拿（锁住 clone 出来立刻放锁，与建连无关）
+        if self.status() != Status::Failed {
+            let client = self.client.lock().await;
+            if let Some(client) = client.as_ref() {
+                return Ok(client.clone());
+            }
         }
 
-        Ok((*client)
-            .clone()
-            .expect("bad state, client should be connected"))
+        // 需要建连：拿建连锁（同一时刻只一个在建）
+        let _connecting = self.connecting.lock().await;
+
+        // 双检查：前一个建连者可能刚建好并放锁，此时直接用它的结果
+        if self.status() != Status::Failed {
+            let client = self.client.lock().await;
+            if let Some(client) = client.as_ref() {
+                return Ok(client.clone());
+            }
+        }
+
+        debug!("reconnecting: {:?}", self.config);
+
+        // 先清掉旧连接，再置 Init：保证「Init 且 client 为 None」是唯一可观测的中间态
+        {
+            let mut client = self.client.lock().await;
+            *client = None;
+        }
+        self.set_status(Status::Init);
+
+        // 建连：不持 client 锁（握手最长 options.timeout）
+        let new_client = match self.connection_provider.new_connection(
+            self.ip,
+            &self.config,
+            &self.options,
+        ) {
+            Ok(fut) => Box::pin(fut).await,
+            Err(err) => Err(ProtoError::from(err)),
+        };
+
+        let new_client = match new_client {
+            Ok(new_client) => new_client,
+            Err(err) => {
+                // 🔐 编号 167：建连失败也要记失败、置 Failed（与 send 的 Err 分支一致）
+                self.set_status(Status::Failed);
+                self.stats.record_connection_failure();
+                return Err(err);
+            }
+        };
+
+        // 写回新连接（锁一瞬）
+        {
+            let mut client = self.client.lock().await;
+            *client = Some(new_client.clone());
+        }
+
+        Ok(new_client)
     }
 
     fn set_status(&self, status: Status) {
@@ -581,5 +619,276 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(server.decayed_srtt(Instant::now()) as u32, 96990);
+    }
+
+    /// 🔐 编号 167：建连失败要置 Failed、记失败、清 client；且第二次查询不会拿旧连接。
+    #[tokio::test]
+    async fn connected_mut_client_records_failure_and_clears_client() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum FailMode {
+            OuterIo,
+            InnerProto,
+        }
+
+        #[derive(Clone)]
+        struct FailProvider {
+            mode: FailMode,
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl ConnectionProvider for FailProvider {
+            type Conn = FailConn;
+            type FutureConn = std::future::Ready<Result<Self::Conn, ProtoError>>;
+            type RuntimeProvider = TokioRuntimeProvider;
+
+            fn new_connection(
+                &self,
+                _ip: IpAddr,
+                _config: &ConnectionConfig,
+                _options: &ResolverOpts,
+            ) -> Result<Self::FutureConn, std::io::Error> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    FailMode::OuterIo => Err(std::io::Error::other("io boom")),
+                    FailMode::InnerProto => {
+                        Ok(std::future::ready(Err(ProtoError::from("proto boom"))))
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct FailConn;
+
+        impl DnsHandle for FailConn {
+            type Response =
+                Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+
+            fn send(&self, _request: DnsRequest) -> Self::Response {
+                Box::pin(once(std::future::ready(Err(ProtoError::from("boom")))))
+            }
+        }
+
+        for mode in [FailMode::OuterIo, FailMode::InnerProto] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+            let connection_config = config.connections.first().unwrap().clone();
+            let ns = NameServer::from_conn(
+                &config,
+                connection_config,
+                Arc::new(ResolverOpts::default()),
+                FailConn,
+                FailProvider {
+                    mode,
+                    attempts: attempts.clone(),
+                },
+            );
+
+            // 模拟已有旧连接但状态失效，触发重建。
+            ns.inner.set_status(Status::Failed);
+
+            let first = ns.inner.connected_mut_client().await;
+            assert!(first.is_err(), "建连失败应返回 Err");
+            assert_eq!(ns.inner.status(), Status::Failed, "建连失败应置 Failed");
+            assert!(
+                ns.inner.client.lock().await.is_none(),
+                "建连失败后 client 应被清空"
+            );
+            assert_eq!(
+                ns.inner.stats.srtt(),
+                Duration::from_millis(150),
+                "建连失败应记入连接失败惩罚"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+            let second = ns.inner.connected_mut_client().await;
+            assert!(second.is_err(), "第二次查询不应拿到旧连接");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "第二次查询应重新尝试建连，而不是复用旧连接"
+            );
+            assert_eq!(ns.inner.status(), Status::Failed);
+            assert!(ns.inner.client.lock().await.is_none());
+        }
+    }
+
+    /// 🔐 编号 168：同上游并发查询只建一次连接、两条都拿到连接。
+    ///
+    /// 注：这条**测不出**修复前后的耗时差异（两版都只握手一次、都约 200ms）——它只是回归保护，
+    /// 钉住「并发不重复建连、两条都成功」。真正能区分修复前后的是
+    /// `no_stale_client_during_reconnect`（未修复版失败、修复版通过）。
+    #[tokio::test]
+    async fn concurrent_connected_mut_client_shares_one_handshake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct SlowProvider {
+            connects: Arc<AtomicUsize>,
+        }
+
+        impl ConnectionProvider for SlowProvider {
+            type Conn = SlowConn;
+            type FutureConn =
+                Pin<Box<dyn std::future::Future<Output = Result<Self::Conn, ProtoError>> + Send>>;
+            type RuntimeProvider = TokioRuntimeProvider;
+
+            fn new_connection(
+                &self,
+                _ip: IpAddr,
+                _config: &ConnectionConfig,
+                _options: &ResolverOpts,
+            ) -> Result<Self::FutureConn, std::io::Error> {
+                let connects = self.connects.clone();
+                Ok(Box::pin(async move {
+                    connects.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok(SlowConn)
+                }))
+            }
+        }
+
+        #[derive(Clone)]
+        struct SlowConn;
+
+        impl DnsHandle for SlowConn {
+            type Response =
+                Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+
+            fn send(&self, _request: DnsRequest) -> Self::Response {
+                Box::pin(once(std::future::ready(Err(ProtoError::from("boom")))))
+            }
+        }
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+        let connection_config = config.connections.first().unwrap().clone();
+        let ns = Arc::new(NameServer::new(
+            &config,
+            connection_config,
+            Arc::new(ResolverOpts::default()),
+            SlowProvider {
+                connects: connects.clone(),
+            },
+        ));
+
+        let started = Instant::now();
+        let a = ns.clone();
+        let b = ns.clone();
+        let t1 = tokio::spawn(async move { a.inner.connected_mut_client().await.map(|_| ()) });
+        let t2 = tokio::spawn(async move { b.inner.connected_mut_client().await.map(|_| ()) });
+        let (r1, r2) = tokio::join!(t1, t2);
+        let elapsed = started.elapsed();
+
+        r1.unwrap().expect("第一条应成功");
+        r2.unwrap().expect("第二条应成功");
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "并发查询只应建一次连接");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "并发查询应共享同一次握手（约 200ms），实际 {elapsed:?}"
+        );
+    }
+
+    /// 🔐 编号 168：重建期间（status=Init）并发来的第二条查询不得拿到旧连接。
+    /// 握手期间 client 锁必须空闲且槽位为空，第二条查询应等待并拿到新连接。
+    #[tokio::test]
+    async fn no_stale_client_during_reconnect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone)]
+        struct ReconnectProvider {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+
+        impl ConnectionProvider for ReconnectProvider {
+            type Conn = TaggedConn;
+            type FutureConn =
+                Pin<Box<dyn std::future::Future<Output = Result<Self::Conn, ProtoError>> + Send>>;
+            type RuntimeProvider = TokioRuntimeProvider;
+
+            fn new_connection(
+                &self,
+                _ip: IpAddr,
+                _config: &ConnectionConfig,
+                _options: &ResolverOpts,
+            ) -> Result<Self::FutureConn, std::io::Error> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Ok(Box::pin(async move {
+                    entered.store(true, Ordering::Release);
+                    while !release.load(Ordering::Acquire) {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(TaggedConn { id: 1 })
+                }))
+            }
+        }
+
+        #[derive(Clone)]
+        struct TaggedConn {
+            id: usize,
+        }
+
+        impl DnsHandle for TaggedConn {
+            type Response =
+                Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+
+            fn send(&self, _request: DnsRequest) -> Self::Response {
+                Box::pin(once(std::future::ready(Err(ProtoError::from("boom")))))
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)));
+        let connection_config = config.connections.first().unwrap().clone();
+        let ns = Arc::new(NameServer::from_conn(
+            &config,
+            connection_config,
+            Arc::new(ResolverOpts::default()),
+            TaggedConn { id: 0 },
+            ReconnectProvider {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        ));
+        ns.inner.set_status(Status::Failed);
+
+        let a = ns.clone();
+        let first = tokio::spawn(async move { a.inner.connected_mut_client().await });
+        let mut spins = 0;
+        while !entered.load(Ordering::Acquire) {
+            assert!(spins < 1000, "建连任务未进入 new_connection");
+            spins += 1;
+            tokio::task::yield_now().await;
+        }
+
+        assert!(ns.inner.connecting.try_lock().is_none(), "握手期间应持有建连锁");
+        assert_eq!(ns.inner.status(), Status::Init, "重建期间状态应为 Init");
+        {
+            let client = ns.inner.client.try_lock().expect("握手期间不应持有 client 锁");
+            assert!(client.is_none(), "先清 client 再置 Init：握手期间槽位应为空");
+        }
+
+        let b = ns.clone();
+        let second = tokio::spawn(async move { b.inner.connected_mut_client().await });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_finished(), "第二条查询不得在重建期间直接拿到旧连接");
+
+        release.store(true, Ordering::Release);
+
+        let first = first.await.unwrap().expect("重建应成功");
+        let second = second.await.unwrap().expect("等待中的查询应共享新连接");
+        assert_eq!(first.id, 1, "第一条查询应拿到新连接");
+        assert_eq!(second.id, 1, "第二条查询不得拿到旧连接");
+        assert!(
+            ns.inner.connecting.try_lock().is_some(),
+            "建连完成后应释放建连锁"
+        );
     }
 }

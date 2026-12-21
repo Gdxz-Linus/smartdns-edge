@@ -702,7 +702,23 @@ mod request {
                 SerialMessage::Bytes(bytes, src_addr, protocol, _) => {
                     use crate::libdns::proto::serialize::binary::{BinDecodable, BinDecoder};
                     let mut decoder = BinDecoder::new(&bytes);
-                    (Message::read(&mut decoder)?, src_addr, protocol)
+                    let message = Message::read(&mut decoder)?;
+                    // 🔐 编号 115：入站请求必须消费完整输入（项目纪律）。
+                    // 只在**入站请求**这条线上收紧：内嵌库的 Message::read / Message::from_vec 不能动
+                    // —— 缓存文件读取（dns_mw_cache.rs:2050）是嵌套读一条消息后还要继续读 tag，
+                    // 上游响应也共用 from_vec（dns_response.rs:190），收紧会把它们弄坏。
+                    if !decoder.is_empty() {
+                        let error = ProtoError::from(format!(
+                            "malformed DNS request: {} trailing byte(s) after message",
+                            bytes.len() - decoder.index()
+                        ));
+                        return Err(super::ProtoErrorKind::FormError {
+                            header: *message.header(),
+                            error: Box::new(error),
+                        }
+                        .into());
+                    }
+                    (message, src_addr, protocol)
                 }
             };
 
@@ -1566,5 +1582,44 @@ mod no_cache_wiring_tests {
             other.no_cache(),
             "替换 domain_rule 后必须按新规则判断（不能沿用构造时的旧快照）"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DnsRequest, SerialMessage};
+    use crate::libdns::Protocol;
+    use crate::libdns::proto::op::{Message, Query};
+    use crate::libdns::proto::rr::{Name, RecordType};
+
+    #[test]
+    fn inbound_request_with_trailing_bytes_is_rejected() {
+        let mut msg = Message::query();
+        msg.add_query(Query::query(
+            Name::from_ascii("a.test.").unwrap(),
+            RecordType::A,
+        ));
+        let mut wire = msg.to_vec().unwrap();
+        wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // 尾部多余 4 字节
+        let sm = SerialMessage::binary(wire, "127.0.0.1:53".parse().unwrap(), Protocol::Udp);
+        let request_id = msg.id();
+        let r: Result<DnsRequest, _> = sm.try_into();
+        let err = r.expect_err("带尾巴的入站请求必须被拒");
+        let (header, _) = err
+            .kind()
+            .as_form_error()
+            .unwrap_or_else(|| panic!("应为带 header 的 FormError，实际 {:?}", err.kind()));
+        assert_eq!(header.id(), request_id, "FormError 必须带上原请求头");
+
+        // 正常报文不受影响
+        let mut msg2 = Message::query();
+        msg2.add_query(Query::query(
+            Name::from_ascii("b.test.").unwrap(),
+            RecordType::A,
+        ));
+        let wire2 = msg2.to_vec().unwrap();
+        let sm2 = SerialMessage::binary(wire2, "127.0.0.1:53".parse().unwrap(), Protocol::Udp);
+        let r2: Result<DnsRequest, _> = sm2.try_into();
+        assert!(r2.is_ok(), "正常入站请求必须解析成功");
     }
 }

@@ -598,6 +598,7 @@ async fn new_connection(
                 path.clone(),
                 // 🔐 Q15：请求头里的 Host（`-http-host`，或按 C 版规则由地址推出来）
                 Some(http_authority(server, server_name, server_addr.port())),
+                options.timeout,
             ));
 
             let (conn, bg) = exchange.await?;
@@ -621,6 +622,7 @@ async fn new_connection(
 
             let exchange: Connecting = DnsExchange::connect(
                 QuicClientStream::builder()
+                    .timeout(options.timeout)
                     .crypto_config(options.tls_config.clone())
                     .build_with_future(
                         binder.bind_quic(bind_addr, server_addr)?,
@@ -657,6 +659,7 @@ async fn new_connection(
 
             let exchange: Connecting = DnsExchange::connect(
                 H3ClientStream::builder()
+                    .timeout(options.timeout)
                     .crypto_config(options.tls_config.clone())
                     .disable_grease(*disable_grease)
                     // 🔐 Q15：请求头里的 Host（`-http-host`，或按 C 版规则由地址推出来）

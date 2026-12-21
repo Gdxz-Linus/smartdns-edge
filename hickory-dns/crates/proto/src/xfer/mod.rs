@@ -196,9 +196,17 @@ impl DnsHandle for BufDnsRequestStreamHandle {
 
         let (request, oneshot) = OneshotDnsRequest::oneshot(request);
         let mut sender = self.sender.clone();
-        let try_send = sender.try_send(request).map_err(|_| {
+        // 🔐 编号 152：区分「通道满」与「通道已断开」。
+        // 原来两种都映射成 Busy；而 Busy 的 `should_retry()==true`、`attempted()==false`，
+        // 向已死的通道发请求时重试层会无限重试不耗尽次数。断开应报 NoConnections：
+        // 它的 `should_retry()==false`，立刻换下一台或重建。
+        let try_send = sender.try_send(request).map_err(|err| {
             debug!("unable to enqueue message");
-            ProtoError::from(ProtoErrorKind::Busy)
+            if err.is_disconnected() {
+                ProtoError::from(ProtoErrorKind::NoConnections)
+            } else {
+                ProtoError::from(ProtoErrorKind::Busy)
+            }
         });
         try_oneshot!(try_send);
 
@@ -401,3 +409,30 @@ impl fmt::Display for Protocol {
 
 #[allow(unused)] // May be unused depending on features
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use crate::op::Message;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn send_to_disconnected_channel_reports_no_connections() {
+        // 🔐 编号 152：通道已断开 → NoConnections（should_retry 为假）；通道满 → Busy
+        let (sender, receiver) = futures_channel::mpsc::channel::<OneshotDnsRequest>(1);
+        let handle = BufDnsRequestStreamHandle { sender };
+        drop(receiver);
+        let req = DnsRequest::new(Message::query(), DnsRequestOptions::default());
+        let mut resp = handle.send(req);
+        let err = futures_util::StreamExt::next(&mut resp)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ProtoErrorKind::NoConnections),
+            "断开应报 NoConnections，实际 {:?}",
+            err.kind()
+        );
+        assert!(!err.should_retry(), "NoConnections 不应重试");
+    }
+}

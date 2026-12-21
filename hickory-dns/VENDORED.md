@@ -283,6 +283,35 @@ NXDomain 应答快速返回 Bogus（修复前该测试会死循环超时）。
   10 过 / 0 败。根仓库 `cargo check --offline` 通过、`cargo clippy --offline` 零告警、
   `cargo fmt -p smartdns -- --check` 通过、`cargo test --offline dns_conf::` 140 过 / 0 败。
 
+### 4.13 源码审查 A 档 P2 第 13 批 · 客户端超时与错误分类（2026-12-20，编号 151/152）
+
+- **编号 151**：`crates/proto/src/h2/h2_client_stream.rs`、`h3/h3_client_stream.rs`、`quic/quic_client_stream.rs`
+  的 `send_message` 原来无请求超时（UDP/TCP/DoT 都有）。给三个客户端各加 `timeout` 字段，
+  `send_message` 用 `tokio::time::timeout` 包住 `inner_send`，超时映射为 `ProtoErrorKind::Timeout`；
+  `HttpsClientConnect::new` 与两个 builder 接受超时参数（默认 5 秒）。两个 provider 传 `options.timeout`。
+- **编号 152**：`crates/proto/src/xfer/mod.rs` 的 `BufDnsRequestStreamHandle::send` 把 `try_send`
+  失败一律映射 `Busy`。改为区分：`TrySendError::is_disconnected()` → `NoConnections`，否则 `Busy`。
+
+### 4.14 源码审查 A 档 P2 第 14 批 · 上游建连（2026-12-20，编号 167/168）
+
+- **编号 167**：`crates/resolver/src/name_server/name_server.rs` 的 `connected_mut_client`：
+  建连失败（`new_connection` 返回 Err 或 future 产出 Err）原来直接 `?` 返回，跳过 `set_status(Failed)` /
+  `stats.record_connection_failure()`，也不清 `client`。改为两处失败都置 Failed + 记失败，且失败后 client 为 None。
+- **编号 168**：`connected_mut_client` 原来 `client.lock().await` 一直持到函数结束（中间夹 `new_connection().await`，
+  最长 5 秒），同上游并发查询被串行阻塞。改为：快路径（status != Failed）短暂锁 client 拿连接；
+  否则拿新增的建连锁 `connecting`，双检查后「先清 client 再置 Init」，**不持 client 锁**建连，建好写回。
+
+### 4.15 源码审查 A 档 P2 第 15 批 · 报文读写与回滚（2026-12-21，编号 115/116/117/178）
+
+- **编号 115**（只动主工程）：`src/dns.rs` 的入站请求解析后检查 `decoder.is_empty()`；**不动**内嵌库
+  `Message::read` / `from_vec`（缓存文件读取是嵌套读一条消息，上游响应共用 from_vec，收紧会坏它们）。
+- **编号 116**：`crates/proto/src/op/message.rs` 的 `Message::read`：头读出后后续解析失败包成
+  `FormError { header, error }`，让 `src/app.rs:1131` 的 FORMERR 分支能命中。
+- **编号 117**：`crates/proto/src/serialize/binary/encoder.rs` 的 `Rollback::rollback` 追加截断缓冲区；
+  `op/message.rs` 的 `to_vec` 返回前按 `encoder.offset()` 截断。
+- **编号 178**：`crates/proto/src/rr/domain/name.rs` 的 `from_encoded_str`：标签中间形态改字节容器；
+  含转义时走 `Label::from_raw_bytes`，支持 `\000`-`\255` 任意字节；无转义路径不变。
+
 ### 4.6 拷进来时就带着的改动（**不是我们改的**，内容已无法追溯）
 
 这份副本**不是干净的上游快照**（第 2 节已证明）。除了我们改的那几处之外，还有一批文件在**拷贝进来的时候就已经被人改过**了 —— 我们没有它们的原始版本可比对，也没法说清"改了哪些、为什么改"。所以这一节只做一件事：**把范围写清楚**，免得以后有人误以为"这个目录就等于上游原版"。

@@ -14,6 +14,7 @@ use core::pin::Pin;
 use core::str::FromStr;
 use core::task::{Context, Poll};
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::future::FutureExt;
@@ -25,7 +26,7 @@ use quinn::{Endpoint, EndpointConfig, TransportConfig};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::error::ProtoError;
+use crate::error::{ProtoError, ProtoErrorKind};
 use crate::http::Version;
 use crate::quic::connect_quic;
 use crate::rustls::client_config;
@@ -56,6 +57,7 @@ pub struct H3ClientStream {
     path: Arc<str>,
     send_request: SendRequest<OpenStreams, Bytes>,
     shutdown_tx: mpsc::Sender<()>,
+    timeout: Duration,
     is_shutdown: bool,
 }
 
@@ -287,12 +289,19 @@ impl DnsRequestSender for H3ClientStream {
             .clone()
             .unwrap_or_else(|| self.server_name.clone());
 
-        Box::pin(Self::inner_send(
-            self.send_request.clone(),
-            Bytes::from(bytes),
-            authority,
-            self.path.clone(),
-        ))
+        // 🔐 编号 151：与 UDP/TCP/TLS 对齐，给请求-响应加超时。
+        // 原来直接 Box::pin(inner_send(...))，上游不回话就永久挂起。
+        let timeout = self.timeout;
+        let send_request = self.send_request.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            tokio::time::timeout(
+                timeout,
+                Self::inner_send(send_request, Bytes::from(bytes), authority, path),
+            )
+            .await
+            .unwrap_or_else(|_| Err(ProtoError::from(ProtoErrorKind::Timeout)))
+        })
         .into()
     }
 
@@ -330,6 +339,7 @@ pub struct H3ClientStreamBuilder {
     crypto_config: rustls::ClientConfig,
     transport_config: Arc<TransportConfig>,
     bind_addr: Option<SocketAddr>,
+    timeout: Option<Duration>,
     disable_grease: bool,
     /// 🔐 Q15（`-http-host`）：请求头里的 Host 单独指定；`None` = 与 SNI 名字一致
     http_host: Option<Arc<str>>,
@@ -351,6 +361,12 @@ impl H3ClientStreamBuilder {
     /// Sets whether to disable GREASE
     pub fn disable_grease(mut self, disable_grease: bool) -> Self {
         self.disable_grease = disable_grease;
+        self
+    }
+
+    /// 🔐 编号 151：请求超时（不设默认 5 秒）
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -484,6 +500,7 @@ impl H3ClientStreamBuilder {
             path,
             send_request,
             shutdown_tx,
+            timeout: self.timeout.unwrap_or(Duration::from_secs(5)),
             is_shutdown: false,
         })
     }
@@ -495,6 +512,7 @@ impl Default for H3ClientStreamBuilder {
             crypto_config: client_config(),
             transport_config: Arc::new(super::transport()),
             bind_addr: None,
+            timeout: None,
             disable_grease: false,
             http_host: None,
         }
