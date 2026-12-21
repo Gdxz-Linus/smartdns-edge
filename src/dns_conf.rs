@@ -358,6 +358,7 @@ impl RuntimeConfig {
             rule_groups: Default::default(),
             rule_group_stack: Default::default(),
             rule_group_begin_lines: Default::default(),
+            rule_group_repeated: Default::default(),
             rule_group_defined_lines: Default::default(),
             dirs: Default::default(),
             fatal_errors: Vec::new(),
@@ -739,8 +740,14 @@ impl RuntimeConfig {
     }
 
     #[inline]
-    pub fn dnsmasq_lease_file(&self) -> Option<&Path> {
-        self.dnsmasq_lease_file.as_deref()
+    pub fn dnsmasq_lease_file(&self) -> Option<PathBuf> {
+        // 编号 73：相对路径永远按配置文件所在目录锚定（不看文件当前存不存在）。
+        // 原先把解析放在 `DnsmasqLeaseFile` 分支里走 `resolve_filepath`，它只在
+        // `is_file()` 为真时锚定；租约文件启动时不存在时保留相对路径，服务方式启动
+        // （cwd=/ 或 System32）永远找不到。
+        self.dnsmasq_lease_file
+            .as_ref()
+            .map(|f| self.anchor_path(f.clone()))
     }
 
     /// cache serve expired
@@ -1541,7 +1548,11 @@ pub struct RuntimeConfigBuilder {
     /// 与 `rule_group_stack` 一一对应的 `group-begin` 行号；`conf-file -g` 与懒加载的
     /// default 帧没有 `group-begin`，对应 `None`。
     rule_group_begin_lines: Vec<Option<usize>>,
-    /// 第一次由 `group-begin ... group-end` 成功定义的组及其起始 `group-begin` 行号。
+    /// 与 `rule_group_stack` 一一对应：该帧是否已在 `group_begin` 时判定为重复
+    /// （`conf-file -g` 与懒加载的 default 帧恒为 `false`）。
+    rule_group_repeated: Vec<bool>,
+    /// 每个非 default 组第一次 `group-begin` 出现的行号（包括未闭合与嵌套的组），
+    /// 供重复定义时指出真正的首次位置。
     rule_group_defined_lines: HashMap<String, Option<usize>>,
     loaded_files: HashSet<PathBuf>,
     dirs: HashSet<PathBuf>,
@@ -1624,11 +1635,41 @@ impl RuntimeConfigBuilder {
         let conf_dir = self.conf_dir;
         let mut cfg = self.config;
 
+        if !self.rule_group_stack.is_empty() {
+            // 🔐 P3-1：走到这里说明还有 group-begin 没有配对的 group-end。
+            // 行为与 C 版一致（src/dns_conf/dns_conf_group.c:163-172 的 pop 保护弹到 default 组为止，
+            // 未闭合组的规则继续生效、不崩溃），但 C 版全程无提示，用户少写一行 group-end 根本无法察觉。
+            // 这里按栈底到栈顶的顺序逐个告警后再合并，规则生效结果不变，只是补上可见性。
+            //
+            // 编号 20：未闭合组同样适用「同名组不得重开」判重 —— 重复块已在
+            // `group_begin` 阶段报错并标记，这里丢弃；兜底再查一次 `rule_groups`，
+            // 覆盖同名组在本帧打开期间被 `conf-file -g` 合并进 `rule_groups` 的情况。
+            for ((name, group), (begin_line, is_repeated)) in self.rule_group_stack.drain(..).zip(
+                self.rule_group_begin_lines
+                    .drain(..)
+                    .zip(self.rule_group_repeated.drain(..)),
+            ) {
+                warn!(
+                    "group-begin \"{name}\" has no matching group-end; its rules stay active in group \"{name}\" (as if group-end were at end of configuration)"
+                );
+                if is_repeated {
+                    continue;
+                }
+                if name != DEFAULT_GROUP && self.rule_groups.contains_key(&name) {
+                    let first_line = self.rule_group_defined_lines.get(&name).copied().flatten();
+                    self.fatal_errors
+                        .push(rule_group_redefinition_error(&name, first_line, begin_line));
+                    continue;
+                }
+                self.rule_groups.entry(name).or_default().merge(group);
+            }
+        }
+
         // 🔐 问题 38（真机测试补漏）：加载期间发现的**致命配置错误**在这里统一上报。
         //
         // 放在这（而不是 load_file 里）是刻意的：这一步已经把所有配置（含 `conf-file`
-        // 引入的、`managed/` 下的）都读完了，因此能**一次报出全部**错误，
-        // 用户改一轮就能改完，而不是"改一个、重启一次、再发现下一个"。
+        // 引入的、`managed/` 下的）都读完了，且未闭合组的重开同名判重也已在上面完成，
+        // 因此能**一次报出全部**错误，用户改一轮就能改完，而不是"改一个、重启一次、再发现下一个"。
         if !self.fatal_errors.is_empty() {
             let mut msg = String::from(
                 "the configuration has errors that would be silently ignored at runtime:",
@@ -1638,20 +1679,6 @@ impl RuntimeConfigBuilder {
                 msg.push_str(err);
             }
             anyhow::bail!(msg);
-        }
-
-        if !self.rule_group_stack.is_empty() {
-            // 🔐 P3-1：走到这里说明还有 group-begin 没有配对的 group-end。
-            // 行为与 C 版一致（src/dns_conf/dns_conf_group.c:163-172 的 pop 保护弹到 default 组为止，
-            // 未闭合组的规则继续生效、不崩溃），但 C 版全程无提示，用户少写一行 group-end 根本无法察觉。
-            // 这里按栈底到栈顶的顺序逐个告警后再合并，规则生效结果不变，只是补上可见性。
-            for (name, group) in self.rule_group_stack.drain(..) {
-                warn!(
-                    "group-begin \"{name}\" has no matching group-end; its rules stay active in group \"{name}\" (as if group-end were at end of configuration)"
-                );
-                self.rule_groups.entry(name).or_default().merge(group);
-            }
-            self.rule_group_begin_lines.clear();
         }
 
         if let Some(resolv_file) = &cfg.resolv_file {
@@ -2166,6 +2193,31 @@ impl RuntimeConfigBuilder {
     /// * **不写这个选项时，嵌套组默认继承外层组**（C 版如此）。这条会打一行提示：
     ///   它改变的是"嵌套组以前是空白组"这个既有行为，不能悄悄改。
     fn group_begin(&mut self, group: &crate::config::GroupBegin, lineno: Option<usize>) {
+        // 编号 20：同名非 default 组只能出现一次 `group-begin`（无论是否闭合、
+        // 是否嵌套）。首次出现就记录行号，后续出现立即报错并标记本帧为重复；
+        // 重复块在 `GroupEnd`/未闭合 drain 中丢弃，不覆盖先定义的内容。
+        let is_repeated = if group.name == DEFAULT_GROUP {
+            false
+        } else if self.rule_group_defined_lines.contains_key(&group.name)
+            || self.rule_groups.contains_key(&group.name)
+        {
+            let first_line = self
+                .rule_group_defined_lines
+                .get(&group.name)
+                .copied()
+                .flatten();
+            self.fatal_errors.push(rule_group_redefinition_error(
+                &group.name,
+                first_line,
+                lineno,
+            ));
+            true
+        } else {
+            self.rule_group_defined_lines
+                .insert(group.name.clone(), lineno);
+            false
+        };
+
         let inherit = match group.inherit.as_deref() {
             Some(v) => Some(v.to_string()),
             None => {
@@ -2224,6 +2276,7 @@ impl RuntimeConfigBuilder {
 
         self.rule_group_stack.push((group.name.clone(), rules));
         self.rule_group_begin_lines.push(lineno);
+        self.rule_group_repeated.push(is_repeated);
     }
 
     /// 当前是否处于**显式写的** `group-begin ... group-end` 块内。
@@ -2348,6 +2401,7 @@ impl RuntimeConfigBuilder {
                 self.rule_group_stack
                     .push((DEFAULT_GROUP.to_string(), RuleGroup::default()));
                 self.rule_group_begin_lines.push(None);
+                self.rule_group_repeated.push(false);
                 &mut self.rule_group_stack.last_mut().unwrap().1
             }
         };
@@ -2611,6 +2665,7 @@ impl RuntimeConfigBuilder {
                             self.rule_group_stack
                                 .push((group.clone(), RuleGroup::default()));
                             self.rule_group_begin_lines.push(None);
+                            self.rule_group_repeated.push(false);
                         }
 
                         if let Err(err) = self.load_conf_file(file.clone()) {
@@ -2624,6 +2679,33 @@ impl RuntimeConfigBuilder {
                             && let Some((name, rule_group)) = self.rule_group_stack.pop()
                         {
                             self.rule_group_begin_lines.pop();
+                            self.rule_group_repeated.pop();
+
+                            // 编号 20：`conf-file -g` 可多次挂同一组，但标量参数只有
+                            // 一个值；两侧都显式写了不同值时不能静默保留先写的。
+                            let conflicts = self
+                                .rule_groups
+                                .get(&name)
+                                .map(|existing| {
+                                    existing.params.conflicting_params(&rule_group.params)
+                                })
+                                .unwrap_or_default();
+                            if !conflicts.is_empty() {
+                                let first_line =
+                                    self.rule_group_defined_lines.get(&name).copied().flatten();
+                                let first = match first_line {
+                                    Some(line) => {
+                                        format!(" (first group-begin at line {line})")
+                                    }
+                                    None => String::new(),
+                                };
+                                self.fatal_errors.push(format!(
+                                    "conflicting values for rule group \"{name}\"{first}: conf-file \"{}\" (attached with -g {name}) sets {} to a different value than the existing group definition; keep one value per group parameter",
+                                    file.display(),
+                                    conflicts.join(", ")
+                                ));
+                            }
+
                             self.rule_groups.entry(name).or_default().merge(rule_group);
                         }
 
@@ -2632,7 +2714,9 @@ impl RuntimeConfigBuilder {
                         }
                     }
                 }
-                DnsmasqLeaseFile(v) => self.dnsmasq_lease_file = Some(self.resolve_filepath(v)),
+                // 编号 73：这里只存原值；相对路径由 getter 按配置目录锚定，
+                // 避免解析阶段按进程工作目录/程序目录探测到别处的同名文件。
+                DnsmasqLeaseFile(v) => self.dnsmasq_lease_file = Some(v),
                 ResolvFile(v) => self.resolv_file = Some(self.resolve_filepath(v)),
                 SrvRecord(v) => rule_group.srv_records.push(v),
                 DomainRule(v) => rule_group.domain_rules.push(v),
@@ -2699,22 +2783,20 @@ impl RuntimeConfigBuilder {
                 GroupEnd => {
                     if let Some((name, rule_group)) = self.rule_group_stack.pop() {
                         let begin_line = self.rule_group_begin_lines.pop().flatten();
-                        // 编号 20：同一个规则组只能有一个 `group-begin ... group-end` 块；
-                        // `default` 是顶层配置的别名，允许重复书写；`conf-file -g` 挂组与
-                        // 未闭合组的 drain 合并不走这里，保持原行为。
-                        if name != DEFAULT_GROUP && self.rule_groups.contains_key(&name) {
-                            let first_line =
-                                self.rule_group_defined_lines.get(&name).copied().flatten();
-                            self.fatal_errors
-                                .push(rule_group_redefinition_error(&name, first_line, begin_line));
-                        } else {
-                            let is_new = !self.rule_groups.contains_key(&name);
-                            self.rule_groups
-                                .entry(name.clone())
-                                .or_default()
-                                .merge(rule_group);
-                            if is_new && name != DEFAULT_GROUP {
-                                self.rule_group_defined_lines.insert(name, begin_line);
+                        let is_repeated = self.rule_group_repeated.pop().unwrap_or(false);
+                        // 编号 20：重复的 `group-begin` 已在 `group_begin` 阶段记录致命错误；
+                        // 这里直接丢弃重复块，不再合并，也不重复报错。
+                        if !is_repeated {
+                            if name != DEFAULT_GROUP && self.rule_groups.contains_key(&name) {
+                                // 兜底：若本帧打开期间同名组被 `conf-file -g` 合并进
+                                // rule_groups，仍视为重复定义。
+                                let first_line =
+                                    self.rule_group_defined_lines.get(&name).copied().flatten();
+                                self.fatal_errors.push(rule_group_redefinition_error(
+                                    &name, first_line, begin_line,
+                                ));
+                            } else {
+                                self.rule_groups.entry(name).or_default().merge(rule_group);
                             }
                         }
                     }
@@ -3837,6 +3919,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 编号 20：第一块闭合、第二块未闭合（缺 group-end）时，重开同名组也必须报错。
+    #[test]
+    fn unclosed_group_redefinition_is_fatal() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-unclosed-group-redef-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                "group-begin office\naddress /a.example/1.2.3.4\ngroup-end\n",
+                "group-begin office\nrr-ttl 222\n",
+            ),
+        )
+        .unwrap();
+
+        let err = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .err()
+            .expect("未闭合组重开同名必须导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("office"), "错误信息必须包含重复的组名: {msg}");
+        assert!(msg.contains("line 1"), "首次定义行号应为第 1 行: {msg}");
+        assert!(msg.contains("line 4"), "重复出现行号应为第 4 行: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 20：`conf-file -g` 挂进同名组时，对已有标量参数写不同值必须报错，
+    /// 不能静默丢弃后写的值。
+    #[test]
+    fn conf_file_group_attach_param_conflict_is_fatal() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-conf-file-param-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(dir.join("a.conf"), "rr-ttl 222\n").unwrap();
+        std::fs::write(
+            &conf,
+            concat!(
+                "group-begin office\n",
+                "rr-ttl 600\n",
+                "group-end\n",
+                "conf-file a.conf -g office\n",
+            ),
+        )
+        .unwrap();
+
+        let err = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .err()
+            .expect("挂组标量参数冲突必须导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("office"), "错误信息必须包含组名: {msg}");
+        assert!(msg.contains("rr-ttl"), "错误信息必须包含冲突参数名: {msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 20（边界）：`conf-file -g` 挂进同名组时，标量参数值相同仍应允许合并。
+    #[test]
+    fn conf_file_group_attach_same_param_value_is_allowed() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-conf-file-param-same-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(dir.join("a.conf"), "rr-ttl 600\n").unwrap();
+        std::fs::write(
+            &conf,
+            concat!(
+                "group-begin office\n",
+                "rr-ttl 600\n",
+                "group-end\n",
+                "conf-file a.conf -g office\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .expect("相同标量参数值不应阻止 conf-file -g 合并");
+        assert_eq!(cfg.rule_group("office").params.rr_ttl, Some(600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 20：嵌套同名组报错时，外层 `group-begin` 是首次行、内层是重复行。
+    #[test]
+    fn nested_duplicate_group_reports_outer_as_first_and_inner_as_repeated() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-nested-group-duplicate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                "group-begin office\n",
+                "address /a.example/1.2.3.4\n",
+                "group-begin office\n",
+                "address /b.example/1.2.3.5\n",
+                "group-end\n",
+                "group-end\n",
+            ),
+        )
+        .unwrap();
+
+        let err = RuntimeConfig::builder()
+            .with_conf_file(&conf)
+            .build()
+            .err()
+            .expect("嵌套同名组必须导致配置构建失败");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("already defined (line 1)"),
+            "首次定义行号应为外层第 1 行: {msg}"
+        );
+        assert!(
+            msg.contains("defining it again at line 3"),
+            "重复出现行号应为内层第 3 行: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 🔐 编号 34：`bind-cert-file` 写相对路径、且文件此刻不存在（自签证书启动时才生成）
     /// 时，读取侧必须锚定到配置目录，不能原样返回相对路径。
     #[test]
@@ -3868,6 +4085,33 @@ mod tests {
         }
         assert!(cert.ends_with("certs/server.crt") || cert.ends_with("certs\\server.crt"));
         assert!(key.ends_with("certs/server.key") || key.ends_with("certs\\server.key"));
+    }
+
+    /// 编号 73：`dnsmasq-lease-file` 写相对路径、且文件此刻不存在时，
+    /// 也必须锚定到配置目录（不能保留相对路径随进程工作目录漂移）。
+    #[test]
+    fn dnsmasq_lease_file_relative_path_anchored_even_if_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-lease-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(&conf, "dnsmasq-lease-file leases/dnsmasq.leases\n").unwrap();
+
+        let cfg = RuntimeConfig::load(Some(dir.clone()), Some(&conf));
+        let lease = cfg
+            .dnsmasq_lease_file()
+            .expect("dnsmasq-lease-file should parse");
+        assert!(
+            lease.is_absolute(),
+            "租约文件路径必须被锚定成绝对路径，实际是 {lease:?}"
+        );
+        assert!(
+            lease.starts_with(&dir),
+            "租约文件路径必须以配置目录开头，实际是 {lease:?}"
+        );
+        assert!(lease.ends_with("dnsmasq.leases"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 🔐 编号 36：带目录成分的路径找不到时，不能按文件名去已知配置目录里换一个文件。

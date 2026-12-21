@@ -94,6 +94,11 @@ pub fn make_dispatch<P: AsRef<Path>>(
     };
     let writable = enabled && file_open_err.is_none();
 
+    // 编号 16：日志文件打不开时，上面的 eprintln 已经承诺「logging to the console only」。
+    // 但 to_console 为 false 时会掉到 Dispatch::none()，日志全丢、与控制台承诺不符。
+    // 这里强制打开控制台，让用户至少能看到日志。
+    let to_console = to_console || file_open_err.is_some();
+
     if let Some(err) = &file_open_err {
         eprintln!(
             "cannot open the log file ({}): {err}; logging to the console only. Check that the directory exists and is writable.",

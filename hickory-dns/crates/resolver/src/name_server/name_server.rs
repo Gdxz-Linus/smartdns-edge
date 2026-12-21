@@ -178,15 +178,15 @@ impl<P: ConnectionProvider> NameServerState<P> {
 
         match response {
             Ok(response) => {
+                // 编号 167：收到应答即表示连接已建立（rcode 错误也说明对方在应答，不是连接坏）——
+                // 原来把 set_status(Established) 放在 `result?` 之后，rcode 错误时早退跳过。
+                // 与同函数 Err 分支的 set_status(Failed) 一致：状态表达的是连接健康度，不是单个查询的结果码。
+                self.set_status(Status::Established);
+
                 // First evaluate if the message succeeded.
                 let result = ProtoError::from_response(response);
                 self.stats.record(rtt, &result);
-                let response = result?;
-
-                // take the remote edns options and store them
-                self.set_status(Status::Established);
-
-                Ok(response)
+                result
             }
             Err(error) => {
                 debug!(ip = %self.ip, config = ?self.config, %error, "failed to connect to name server");
@@ -889,6 +889,64 @@ mod tests {
         assert!(
             ns.inner.connecting.try_lock().is_some(),
             "建连完成后应释放建连锁"
+        );
+    }
+
+    /// 🔐 编号 167：收到 rcode 错误（ServFail）的应答时，连接状态也应置 Established。
+    #[tokio::test]
+    async fn send_sets_established_even_on_error_rcode() {
+        #[derive(Clone)]
+        struct ErrRcodeConn;
+
+        impl DnsHandle for ErrRcodeConn {
+            type Response =
+                Pin<Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send>>;
+
+            fn send(&self, request: DnsRequest) -> Self::Response {
+                let mut msg = Message::response(request.id(), request.op_code());
+                msg.set_response_code(ResponseCode::ServFail);
+                let resp = DnsResponse::from_message(msg).unwrap();
+                Box::pin(once(std::future::ready(Ok(resp))))
+            }
+        }
+
+        #[derive(Clone)]
+        struct DummyProvider;
+
+        impl ConnectionProvider for DummyProvider {
+            type Conn = ErrRcodeConn;
+            type FutureConn = std::future::Ready<Result<Self::Conn, ProtoError>>;
+            type RuntimeProvider = TokioRuntimeProvider;
+
+            fn new_connection(
+                &self,
+                _ip: IpAddr,
+                _config: &ConnectionConfig,
+                _options: &ResolverOpts,
+            ) -> Result<Self::FutureConn, std::io::Error> {
+                Err(std::io::Error::other("send test should not create a new connection"))
+            }
+        }
+
+        let config = NameServerConfig::udp(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)));
+        let connection_config = config.connections.first().unwrap().clone();
+        let ns = NameServer::from_conn(
+            &config,
+            connection_config,
+            Arc::new(ResolverOpts::default()),
+            ErrRcodeConn,
+            DummyProvider,
+        );
+        ns.inner.set_status(Status::Init);
+
+        let request = DnsRequest::new(Message::query(), DnsRequestOptions::default());
+        let result = ns.send(request).first_answer().await;
+
+        assert!(result.is_err(), "ServFail 应答应转换为错误返回");
+        assert_eq!(
+            ns.inner.status(),
+            Status::Established,
+            "收到 ServFail 应答说明连接可用，状态应为 Established"
         );
     }
 }

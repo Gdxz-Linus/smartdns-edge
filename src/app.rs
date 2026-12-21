@@ -901,6 +901,12 @@ fn servfail_stub(message: &SerialMessage) -> Option<SerialMessage> {
     Some(SerialMessage::raw(response_message, addr, protocol))
 }
 
+/// 编号 115/116：畸形报文的 FormError 分支是否应当应答。
+/// 与 Ok 分支的 P0-2 同一约定：QR=1 的「响应包」绝不回应（会形成回环），静默丢弃。
+fn should_reply_form_error(header: &crate::libdns::proto::op::Header) -> bool {
+    header.message_type() != crate::libdns::proto::op::MessageType::Response
+}
+
 async fn process_inner(
     handler: Arc<DnsMiddlewareHandler>,
     message: SerialMessage,
@@ -1146,11 +1152,16 @@ async fn process_inner(
                 error = error,
             );
 
-            let mut response_header = Header::response_from_request(&request_header);
-            response_header.set_response_code(ResponseCode::FormErr);
-            let mut response_message = Message::query().to_response();
-            response_message.set_header(response_header);
-            Some(SerialMessage::raw(response_message, addr, protocol))
+            // 编号 115/116：带尾字节的 QR=1 响应包不要回 FORMERR（同 Ok 分支 P0-2 约定）。
+            if !should_reply_form_error(&request_header) {
+                None
+            } else {
+                let mut response_header = Header::response_from_request(&request_header);
+                response_header.set_response_code(ResponseCode::FormErr);
+                let mut response_message = Message::query().to_response();
+                response_message.set_header(response_header);
+                Some(SerialMessage::raw(response_message, addr, protocol))
+            }
         }
         // 🔐 兜底：走到这里说明连"问题段"都解析不出来（例如被截断的残包、只有报文头的畸形包）。
         // 以前这里回的是一个 `Message::query()`——那不是应答，是一个**查询**（QR=0、全零计数、
@@ -1409,19 +1420,16 @@ impl
         //
         // 这是可信代理功能的**正当用途**：代理后面的访客设备按真实 IP 分到 guest 组。
         // （ACL 的放行判定在 `dns_mw.rs`，那里仍用真实对端，两者刻意分开。）
-        let client_ip = req.forwarded_client().unwrap_or(req.src().ip());
+        // 编号 75：v4-mapped 客户端（双栈监听下的 IPv4 客户端为 ::ffff:a.b.c.d）要先归一成 IPv4，
+        // 否则 Client::IpAddr 的 V4 网段 matches 也会对 false，IP 型 client-rules 失配。
+        let client_ip =
+            crate::dns_mw::normalize_ip(req.forwarded_client().unwrap_or(req.src().ip()));
 
         // ⚠️ 但 **MAC 规则必须用真实对端地址**：MAC 是从本机 ARP/邻居表查出来的，
         // 而 ARP 表里只有**真实局域网地址**。拿一个"代理报来的公网地址"去查 ARP
         // 必然查不到，那会让所有 MAC 规则在挂代理的部署里静默失效 ——
         // 属于"配了不生效"，正是本项目反复治理的一类问题。
-        let arp_ip = match req.src().ip() {
-            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => std::net::IpAddr::V4(v4),
-                None => std::net::IpAddr::V6(v6),
-            },
-            other => other,
-        };
+        let arp_ip = crate::dns_mw::normalize_ip(req.src().ip());
 
         let mut matched_group = None;
 
@@ -1557,6 +1565,20 @@ mod p0_2_tests {
         // 连报文都解析不了时只能放弃（返回 None，不 panic）
         let garbage = SerialMessage::binary(vec![0u8, 1, 2], addr, crate::libdns::Protocol::Udp);
         assert!(servfail_stub(&garbage).is_none());
+    }
+
+    #[test]
+    fn form_error_does_not_reply_to_response_packets() {
+        let r = Message::new(0x1234, MessageType::Response, OpCode::Query);
+        assert!(
+            !should_reply_form_error(r.header()),
+            "QR=1 的响应包不得回 FORMERR"
+        );
+        let q = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        assert!(
+            should_reply_form_error(q.header()),
+            "QR=0 的查询要回 FORMERR"
+        );
     }
 }
 

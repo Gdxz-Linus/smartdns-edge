@@ -104,6 +104,36 @@ pub struct GroupParams {
     pub dualstack_ip_selection: Option<bool>,
 }
 
+/// 组级标量参数清单：`GroupParams` 字段名与用户配置项名一一对应。
+///
+/// `inherit_from` 与 `conflicting_params` 共用这份清单，新增字段时只改这里。
+macro_rules! for_each_group_param {
+    ($callback:ident) => {
+        $callback!(
+            force_no_cname => "force-no-CNAME",
+            force_aaaa_soa => "force-AAAA-SOA",
+            ipset_timeout => "ipset-timeout",
+            nftset_timeout => "nftset-timeout",
+            rr_ttl_min => "rr-ttl-min",
+            rr_ttl_max => "rr-ttl-max",
+            rr_ttl_reply_max => "rr-ttl-reply-max",
+            local_ttl => "local-ttl",
+            dualstack_ip_allow_force_aaaa => "dualstack-ip-allow-force-AAAA",
+            dualstack_ip_selection_threshold => "dualstack-ip-selection-threshold",
+            max_reply_ip_num => "max-reply-ip-num",
+            rr_ttl => "rr-ttl",
+            response_mode => "response-mode",
+            speed_check_mode => "speed-check-mode",
+            serve_expired => "serve-expired",
+            serve_expired_reply_ttl => "serve-expired-reply-ttl",
+            prefetch_domain => "prefetch-domain",
+            dns64_prefix => "dns64",
+            edns_client_subnet => "edns-client-subnet",
+            dualstack_ip_selection => "dualstack-ip-selection",
+        );
+    };
+}
+
 impl GroupParams {
     /// 把「被继承组」的值填进本组的空缺位。
     ///
@@ -111,7 +141,7 @@ impl GroupParams {
     /// 只有本组**没写**（`None`）的格子才接受继承值，本组写了的一律保留。
     pub fn inherit_from(&mut self, other: &GroupParams) {
         macro_rules! fill {
-            ($($field:ident),* $(,)?) => {
+            ($($field:ident => $config_name:literal),* $(,)?) => {
                 $( if self.$field.is_none() {
                     // ⚠️ 用 `clone()` 而不是直接赋值：并非所有字段都是 `Copy`
                     // （`speed_check_mode` 装的是 `SpeedCheckModeList`，内含 `Vec`）。
@@ -120,28 +150,28 @@ impl GroupParams {
                 } )*
             };
         }
-        fill!(
-            force_no_cname,
-            force_aaaa_soa,
-            ipset_timeout,
-            nftset_timeout,
-            rr_ttl_min,
-            rr_ttl_max,
-            rr_ttl_reply_max,
-            local_ttl,
-            dualstack_ip_allow_force_aaaa,
-            dualstack_ip_selection_threshold,
-            max_reply_ip_num,
-            rr_ttl,
-            response_mode,
-            speed_check_mode,
-            serve_expired,
-            serve_expired_reply_ttl,
-            prefetch_domain,
-            dns64_prefix,
-            edns_client_subnet,
-            dualstack_ip_selection,
-        );
+        for_each_group_param!(fill);
+    }
+
+    /// 返回本组与 `other` 都显式设置、但值不同的组级参数（用户配置项名）。
+    ///
+    /// 只比较两侧都是 `Some` 且值不同的字段；一侧没写是合法继承/补空，
+    /// 不能算冲突。
+    pub(crate) fn conflicting_params(&self, other: &GroupParams) -> Vec<&'static str> {
+        let mut conflicts = Vec::new();
+        macro_rules! collect {
+            ($($field:ident => $config_name:literal),* $(,)?) => {
+                $(
+                    if let (Some(left), Some(right)) = (&self.$field, &other.$field)
+                        && left != right
+                    {
+                        conflicts.push($config_name);
+                    }
+                )*
+            };
+        }
+        for_each_group_param!(collect);
+        conflicts
     }
 
     /// 本组是否一个参数都没写（用于诊断与测试）。

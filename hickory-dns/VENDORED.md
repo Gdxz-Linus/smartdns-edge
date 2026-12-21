@@ -312,6 +312,15 @@ NXDomain 应答快速返回 Bogus（修复前该测试会死循环超时）。
 - **编号 178**：`crates/proto/src/rr/domain/name.rs` 的 `from_encoded_str`：标签中间形态改字节容器；
   含转义时走 `Label::from_raw_bytes`，支持 `\000`-`\255` 任意字节；无转义路径不变。
 
+### 4.16 源码审查 A 档 P2 复审返修第 3 次（2026-12-21，编号 67、167）
+
+- **编号 67**（主工程 `src/libdns/custom/connection_provider.rs`）：`QuicUdpSocket::max_receive_segments()`
+  由 `quinn::udp::BATCH_SIZE` 改为 `self.inner.gro_segments()`（与 quinn 自己的 TokioRuntime 包装一致）；
+  macOS/BSD 分支 `try_send` 补 ECN（socket2 写 TOS/TCLASS，并串行化设置与发送以避免并发覆盖）并把非 WouldBlock
+  错误改为 log 后返 Ok（与 inner.send 一致）。
+- **编号 167**（内嵌 `hickory-dns/crates/resolver/src/name_server/name_server.rs`）：`send` 收到应答即置
+  `Established`（原来放在 `result?` 之后，rcode 错误时早退跳过）；新增单测。
+
 ### 4.6 拷进来时就带着的改动（**不是我们改的**，内容已无法追溯）
 
 这份副本**不是干净的上游快照**（第 2 节已证明）。除了我们改的那几处之外，还有一批文件在**拷贝进来的时候就已经被人改过**了 —— 我们没有它们的原始版本可比对，也没法说清"改了哪些、为什么改"。所以这一节只做一件事：**把范围写清楚**，免得以后有人误以为"这个目录就等于上游原版"。

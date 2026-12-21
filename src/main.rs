@@ -132,6 +132,14 @@ impl Cli {
             None
         };
 
+        // 编号 3：`test` 子命令需要控制台日志级别（未给 -v/-q 时默认 INFO）。
+        // 先取出来，避免 match 移动 self.command 后再访问 self。
+        let test_log_level = if self.is_log_level_present() {
+            self.log_level().unwrap_or(log::Level::INFO)
+        } else {
+            log::Level::INFO
+        };
+
         match self.command {
             Commands::Run {
                 directory,
@@ -365,6 +373,10 @@ impl Cli {
                 warn!("please enable `service` feature")
             }
             Commands::Test { directory, conf } => {
+                // 编号 3：test 子命令一直没装日志 dispatcher —— 不带 -v/-q 时
+                // log::info!/warn! 发不出去，配置告警与「configuration test passed」全丢（实测 stdout 0 字节）。
+                // 这里装一个控制台 dispatcher 保持到本分支结束。
+                let _test_log_guard = crate::log::console(test_log_level);
                 let cfg = RuntimeConfig::load(directory, conf);
 
                 // 🔐 13-⑥：`test` 也与真正启动走同一套准备（见上面 `Run` 分支的说明），

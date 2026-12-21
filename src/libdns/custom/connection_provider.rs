@@ -920,6 +920,15 @@ impl QuicSocketBinder for TokioRuntimeProvider {
             io,
             inner,
             connected,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            send_lock: std::sync::Mutex::new(()),
         }))
     }
 }
@@ -943,6 +952,16 @@ struct QuicUdpSocket {
     /// 套接字是否已 `connect()` 到上游（connect 失败时是未连接，仍需带地址发送）
     #[allow(dead_code)]
     connected: bool,
+    /// macOS/BSD 上「写 TOS/TCLASS + 发送」必须原子，避免 Endpoint / Connection 并发覆盖 ECN。
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    send_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
@@ -1006,12 +1025,64 @@ impl quinn::AsyncUdpSocket for QuicUdpSocket {
             target_os = "dragonfly"
         ))]
         if self.connected {
-            // `io.try_send` 内部已经做 `try_io(Interest::WRITABLE, ...)`，直接不带地址发送。
-            return self.io.try_send(transmit.contents).map(|_| ());
+            // 编号 67：macOS/BSD 上已连接套接字不能用 msg_name（EISCONN），改不带地址发送。
+            // 为了不丢 ECN：把 transmit.ecn 写到套接字的 TOS/TCLASS 选项上（等价于 cmsg）。
+            // quinn 的 Endpoint 与 Connection 共享同一个 socket 并发调用 try_send，
+            // 这里串行化「设置选项 + 发送」，避免两次发送相互覆盖 ECN。
+            let _guard = self.send_lock.lock().unwrap_or_else(|err| err.into_inner());
+            if let Err(err) = self.apply_ecn(transmit) {
+                crate::log::debug!("macOS/BSD QUIC set ECN failed (continuing): {err}");
+            }
+            // 非 WouldBlock 错误与 quinn-udp 的 inner.send 一致：log 后返 Ok。
+            return match self.io.try_send(transmit.contents) {
+                Ok(_) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(err),
+                Err(err) => {
+                    crate::log::debug!(
+                        "macOS/BSD QUIC try_send ignored error (as quinn-udp send): {err}"
+                    );
+                    Ok(())
+                }
+            };
         }
         self.io.try_io(tokio::io::Interest::WRITABLE, || {
             self.inner.send((&*self.io).into(), transmit)
         })
+    }
+
+    /// 编号 67：把 `transmit.ecn` 写入套接字默认 TOS/TCLASS，供已连接分支的不带地址
+    /// `io.try_send` 使用（等价于 quinn-udp `prepare_msg` 里的 cmsg）。
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn apply_ecn(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        let socket = socket2::SockRef::from(&*self.io);
+        // None 也要写 0，清除该套接字上一次设置过的 ECN 位。
+        let ecn = transmit.ecn.map_or(0, |ecn| u32::from(ecn as u8));
+        // 与 quinn-udp 的 prepare_msg 一致：IPv4 及 IPv4-mapped IPv6 使用 IP_TOS。
+        let is_ipv4 = transmit.destination.is_ipv4()
+            || matches!(
+                transmit.destination.ip(),
+                IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some()
+            );
+        if is_ipv4 {
+            return socket.set_tos_v4(ecn);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            socket.set_tclass_v6(ecn)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            // socket2 0.6.0 未在 iOS 上暴露 set_tclass_v6；IPv6 ECN 退化为不设置，
+            // 发送本身不受影响。IPv4 仍由上面的 set_tos_v4 覆盖。
+            Ok(())
+        }
     }
 
     fn poll_recv(
@@ -1039,7 +1110,10 @@ impl quinn::AsyncUdpSocket for QuicUdpSocket {
     }
 
     fn max_receive_segments(&self) -> usize {
-        quinn::udp::BATCH_SIZE
+        // 编号 67：与 quinn 自己的 TokioRuntime 包装一致，返回 GRO 段数而不是 BATCH_SIZE。
+        // quinn 的 RecvState 按 max_udp_payload_size * max_receive_segments * BATCH_SIZE
+        // 分配接收缓冲；误用 BATCH_SIZE 会让 macOS（gro_segments=1, BATCH_SIZE=32）多占 32 倍。
+        self.inner.gro_segments()
     }
 
     fn may_fragment(&self) -> bool {

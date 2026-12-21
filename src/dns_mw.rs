@@ -20,7 +20,7 @@ pub type DnsMiddlewareHost = MiddlewareHost<DnsContext, DnsRequest, DnsResponse,
 ///
 /// 抽成独立函数是为了让 `search` 与 `resolve_rule_group` **共用同一归一化**，
 /// 不再各写一遍（原先这两处就各写了一份同样的 8 行代码）。
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     if let IpAddr::V6(addr) = ip
         && let Some(addr) = addr.to_ipv4_mapped()
     {
