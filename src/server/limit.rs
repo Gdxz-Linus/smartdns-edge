@@ -62,8 +62,8 @@ impl SourceKey {
 }
 
 pub struct ConnectionLimiter {
-    max_connections: usize,
-    max_per_source: usize,
+    max_connections: AtomicUsize,
+    max_per_source: AtomicUsize,
     current: AtomicUsize,
     rejected: AtomicUsize,
     per_source: Mutex<HashMap<SourceKey, usize>>,
@@ -115,16 +115,25 @@ fn auto_max_per_source(max_connections: usize) -> usize {
     (max_connections / 8).clamp(64, 2048)
 }
 
+fn resolve_limits(
+    configured_max: Option<usize>,
+    configured_per_source: Option<usize>,
+) -> (usize, usize) {
+    let max_connections = match configured_max {
+        Some(n) if n > 0 => n,
+        _ => auto_max_connections(),
+    };
+    let max_per_source = match configured_per_source {
+        Some(n) if n > 0 => n,
+        _ => auto_max_per_source(max_connections),
+    };
+    (max_connections, max_per_source)
+}
+
 impl ConnectionLimiter {
     fn new(configured_max: Option<usize>, configured_per_source: Option<usize>) -> Self {
-        let max_connections = match configured_max {
-            Some(n) if n > 0 => n,
-            _ => auto_max_connections(),
-        };
-        let max_per_source = match configured_per_source {
-            Some(n) if n > 0 => n,
-            _ => auto_max_per_source(max_connections),
-        };
+        let (max_connections, max_per_source) =
+            resolve_limits(configured_max, configured_per_source);
 
         crate::log::info!(
             "connection limits: total {}, per source {} (adjust with max-connections / max-connections-per-ip)",
@@ -133,11 +142,39 @@ impl ConnectionLimiter {
         );
 
         Self {
-            max_connections,
-            max_per_source,
+            max_connections: AtomicUsize::new(max_connections),
+            max_per_source: AtomicUsize::new(max_per_source),
             current: AtomicUsize::new(0),
             rejected: AtomicUsize::new(0),
             per_source: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 配置热重载时就地更新上限（保持同一个实例，当前连接计数不丢）。
+    ///
+    /// 🔐 编号 63：之前 `GLOBAL` 是 `OnceLock`，第二次 `set` 的 `Err` 被 `let _ =`
+    /// 静默丢弃；而限额字段又是构造时定死的 `usize`，热重载永远改不到。
+    /// 这里就地更新，不换新对象 —— 换新对象会把 `current` 清零，
+    /// 更换瞬间实际在线的连接无人计数，等于给攻击者开窗口。
+    pub fn update_limits(
+        &self,
+        configured_max: Option<usize>,
+        configured_per_source: Option<usize>,
+    ) {
+        let (max_connections, max_per_source) =
+            resolve_limits(configured_max, configured_per_source);
+        let previous_max = self
+            .max_connections
+            .swap(max_connections, Ordering::Relaxed);
+        let previous_per_source = self.max_per_source.swap(max_per_source, Ordering::Relaxed);
+        // 计划刷新等定时重载会反复走同一条路径；只在值真的变化时打印，
+        // 既能让热重载改完在日志里可见，也不会周期性刷屏。
+        if previous_max != max_connections || previous_per_source != max_per_source {
+            crate::log::info!(
+                "connection limits updated: total {}, per source {} (adjust with max-connections / max-connections-per-ip)",
+                max_connections,
+                max_per_source
+            );
         }
     }
 
@@ -174,10 +211,13 @@ impl ConnectionLimiter {
             // 最坏情况也只是某个计数不准 —— 远好过"所有连接都进不来"。
             // 全仓库另外 52 处也是这么处理的，这里保持一致。
             let mut map = self.per_source.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(key).or_insert(0);
-            if *entry >= self.max_per_source
-                || self.current.load(Ordering::Relaxed) >= self.max_connections
-            {
+            // 🔐 编号 62：先查后写。原来 `entry(key).or_insert(0)` 会在判定前插入
+            // 一个 0 计数条目，超限拒绝后该条目永远不会走 `Drop` 删除，扫描/洪水
+            // 会持续撑大 `per_source` 表。现在只有放行时才写入。
+            let per = map.get(&key).copied().unwrap_or(0);
+            let max_per_source = self.max_per_source.load(Ordering::Relaxed);
+            let max_connections = self.max_connections.load(Ordering::Relaxed);
+            if per >= max_per_source || self.current.load(Ordering::Relaxed) >= max_connections {
                 self.rejected.fetch_add(1, Ordering::Relaxed);
                 // 日志限流：每累计 32 次才打一条，避免被刷爆
                 if self.rejected.load(Ordering::Relaxed) % 32 == 1 {
@@ -185,13 +225,13 @@ impl ConnectionLimiter {
                         "connection limit reached; refusing a connection from {} (current {}, limit {}; {} refused so far)",
                         addr,
                         self.current.load(Ordering::Relaxed),
-                        self.max_connections,
+                        max_connections,
                         self.rejected.load(Ordering::Relaxed)
                     );
                 }
                 return None;
             }
-            *entry += 1;
+            map.insert(key, per + 1);
             // 🔐 编号 40：全局计数必须与上面的检查在**同一个临界区**内自增。
             // 原来 `fetch_add` 在锁外，两个并发连接可以同时读到
             // `current = max_connections - 1`、都通过检查、都自增，
@@ -211,7 +251,7 @@ impl ConnectionLimiter {
         (
             self.current.load(Ordering::Relaxed),
             self.rejected.load(Ordering::Relaxed),
-            self.max_connections,
+            self.max_connections.load(Ordering::Relaxed),
         )
     }
 }
@@ -220,10 +260,11 @@ static GLOBAL: OnceLock<Arc<ConnectionLimiter>> = OnceLock::new();
 
 /// 由启动流程按配置初始化；未初始化时按自动值创建（测试等场景也能用）
 pub fn init(max_connections: Option<usize>, max_per_source: Option<usize>) {
-    let _ = GLOBAL.set(Arc::new(ConnectionLimiter::new(
-        max_connections,
-        max_per_source,
-    )));
+    // 🔐 编号 63：已存在时不能丢弃更新，必须把新的上限就地写入同一个实例；
+    // 第一次才创建。`GLOBAL` 保持 `OnceLock`，保证所有调用方共享同一个对象。
+    let limiter =
+        GLOBAL.get_or_init(|| Arc::new(ConnectionLimiter::new(max_connections, max_per_source)));
+    limiter.update_limits(max_connections, max_per_source);
 }
 
 pub fn global() -> Arc<ConnectionLimiter> {
@@ -266,6 +307,20 @@ pub fn register_listener(
             addr,
             Arc::new(ConnectionLimiter::new(max_connections, max_per_source)),
         );
+}
+
+/// 注销某个监听的独立限额（配置里不再有覆盖选项、或监听被移除时调用）。
+///
+/// 🔐 编号 64：以前只增不减 —— 监听配了 `-max-connections` 又删掉后热重载，
+/// 旧限额仍按同一个监听地址生效（新监听不登记、但表里旧条目还在）。
+///
+/// ⚠️ 调用方必须保证**只对非 UDP 监听调用**：UDP 与 TCP 同端口是常规部署，
+/// 注销由 UDP 一侧触发会把同端口 TCP 的限额误删。
+pub fn unregister_listener(addr: std::net::SocketAddr) {
+    let _ = listeners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&addr);
 }
 
 /// 取某个监听的独立限额（没登记就返回 None，表示只受全局限制）
@@ -528,7 +583,63 @@ mod tests {
             (512..=16384).contains(&max),
             "自动上限应在 512~16384，实际 {max}"
         );
-        assert!(limiter.max_per_source >= 64);
+        assert!(limiter.max_per_source.load(Ordering::Relaxed) >= 64);
+    }
+
+    /// 🔐 编号 62：被拒绝的来源不得在 per_source 留下永不删除的 0 计数条目。
+    #[test]
+    fn rejected_sources_do_not_grow_the_source_table() {
+        let limiter = Arc::new(ConnectionLimiter::new(Some(1), Some(1)));
+        // 占满唯一的全局配额
+        let _hold = limiter.acquire("203.0.113.1".parse().unwrap()).unwrap();
+        let before = limiter.per_source.lock().unwrap().len();
+        // 被拒 100 个不同来源
+        for i in 0u32..100 {
+            let ip: IpAddr = format!("198.51.100.{}", i % 250 + 1).parse().unwrap();
+            assert!(limiter.acquire(ip).is_none(), "全局配额已满，应被拒");
+        }
+        let after = limiter.per_source.lock().unwrap().len();
+        assert_eq!(
+            after, before,
+            "被拒的来源不得在表里留下记录（修前每个被拒来源会留一条 0 计数条目）"
+        );
+    }
+
+    /// 🔐 编号 63：上限要能就地更新（热重载不会重建实例，当前连接数保留）。
+    #[test]
+    fn update_limits_applies_in_place_and_keeps_current() {
+        let limiter = Arc::new(ConnectionLimiter::new(Some(10), Some(10)));
+        let ip: IpAddr = "192.0.2.55".parse().unwrap();
+        let g1 = limiter.acquire(ip).unwrap();
+        let g2 = limiter.acquire(ip).unwrap();
+        assert_eq!(limiter.stats().0, 2);
+
+        // 热重载把上限调到 1：已有连接不受影响（不踢），新连接被拒
+        limiter.update_limits(Some(1), Some(1));
+        assert_eq!(limiter.stats().2, 1, "总上限应已被就地更新");
+        assert_eq!(limiter.stats().0, 2, "当前连接计数不得因更换上限而归零");
+        assert!(limiter.acquire(ip).is_none(), "上限下调后新连接应被拒");
+
+        drop(g1);
+        drop(g2);
+        assert_eq!(limiter.stats().0, 0);
+        assert!(limiter.acquire(ip).is_some(), "释放后新连接可过");
+    }
+
+    /// 🔐 编号 64：逐监听限额要能注销（删掉配置或监听后不得残留旧限额）。
+    #[test]
+    fn listener_limits_can_be_unregistered() {
+        let addr: std::net::SocketAddr = "127.0.0.1:65531".parse().unwrap();
+        register_listener(addr, Some(3), None);
+        assert!(for_listener(addr).is_some());
+
+        unregister_listener(addr);
+        assert!(for_listener(addr).is_none(), "注销后不得再取到旧限额");
+
+        // 重新登记应拿到新值（覆盖旧值）
+        register_listener(addr, Some(7), None);
+        assert_eq!(for_listener(addr).unwrap().stats().2, 7);
+        unregister_listener(addr);
     }
 
     /// 🔐 编号 40：检查与自增必须在同一临界区，并发接入不能突破 max_connections。

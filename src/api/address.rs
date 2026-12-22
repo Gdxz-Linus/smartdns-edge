@@ -414,12 +414,21 @@ fn split_lines_keep_endings(text: &str) -> Vec<&str> {
 fn line_is_address_for(line: &str, domain: &crate::config::Domain) -> bool {
     use crate::config::parser::NomParser as _;
 
+    const KEYWORD: &str = "address";
+
     let trimmed = line.trim_start();
-    // 快速排除：不是以 address 开头就不可能是
-    let Some(rest) = trimmed.strip_prefix("address") else {
+    // 配置解析器用 `tag_no_case` 识别关键字，这里必须同样大小写不敏感。
+    // `str::get` 在非字符边界返回 None，不会像固定偏移索引那样 panic。
+    let Some(keyword) = trimmed.get(..KEYWORD.len()) else {
         return false;
     };
-    // `addressxxx` 这种不算
+    if !keyword.eq_ignore_ascii_case(KEYWORD) {
+        return false;
+    }
+    let Some(rest) = trimmed.get(KEYWORD.len()..) else {
+        return false;
+    };
+    // `addressxxx` / `address/a.test/...` 这种后面不是空白的不算
     if !rest.starts_with(|c: char| c.is_whitespace()) {
         return false;
     }
@@ -733,5 +742,44 @@ mod tests {
             out, "address /a.test/9.9.9.9\r\naddress /b.test/2.2.2.2\r\n",
             "CRLF must be preserved"
         );
+    }
+
+    #[test]
+    fn line_is_address_accepts_keyword_case_variants() {
+        let domain: crate::config::Domain = "a.test".parse().unwrap();
+
+        for line in [
+            "address /a.test/1.2.3.4",
+            "Address /a.test/1.2.3.4",
+            "ADDRESS /a.test/1.2.3.4",
+            "  ADDRESS /a.test/1.2.3.4 # trailing comment\r\n",
+            "Address\t/a.test/1.2.3.4",
+        ] {
+            assert!(
+                line_is_address_for(line, &domain),
+                "{line:?} 应当识别为 a.test 的 address 规则"
+            );
+        }
+    }
+
+    #[test]
+    fn line_is_address_rejects_pseudo_keywords_and_other_domains() {
+        let domain: crate::config::Domain = "a.test".parse().unwrap();
+
+        for line in [
+            "address /other.test/1.2.3.4",
+            "ADDRESS /other.test/1.2.3.4",
+            "addressxxx /a.test/1.2.3.4",
+            "ADDRESSXXX /a.test/1.2.3.4",
+            "address/a.test/1.2.3.4",
+            "ADDRESS/a.test/1.2.3.4",
+            "address",
+            "aaaaaa中 /a.test/1.2.3.4",
+        ] {
+            assert!(
+                !line_is_address_for(line, &domain),
+                "{line:?} 不应被识别为 a.test 的 address 规则"
+            );
+        }
     }
 }

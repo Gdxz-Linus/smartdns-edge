@@ -99,6 +99,12 @@ impl App {
         }
 
         *self.cfg.write().await = new_cfg;
+        // 🔐 编号 63：热重载同样可能改了 max-connections / max-connections-per-ip ——
+        // 不就地更新的话，改了配置就不生效（只能重启进程）。
+        {
+            let cfg = self.cfg.read().await;
+            crate::server::limit::init(cfg.max_connections(), cfg.max_connections_per_ip());
+        }
         // 🔐 13-⑥：热重载可能改了 `trusted-proxy`，管理后台的全局清单也要跟着更新 ——
         // 否则会出现"改了配置不生效"（而那正是本项目反复治理的一类问题）。
         crate::api::init_trusted_proxies(self.cfg.read().await.trusted_proxies());
@@ -238,6 +244,26 @@ impl App {
         };
 
         if !shutdowns.is_empty() {
+            // 🔐 编号 64：监听被移除时注销逐监听限额（在 shutdown 前完成）。
+            // UDP 监听不碰限额表；同地址若还有带限额的其它协议监听
+            // （如 TCP 与 QUIC 共用端口），也不能把对方正在用的条目删掉。
+            for k in &shutdowns {
+                if matches!(k, crate::config::BindAddrConfig::Udp(_)) {
+                    continue;
+                }
+                let addr = k.sock_addr();
+                let another_listener_has_limits = cfg.binds().iter().any(|b| {
+                    b.sock_addr() == addr
+                        && !matches!(b, crate::config::BindAddrConfig::Udp(_))
+                        && {
+                            let opts = b.server_opts();
+                            opts.max_connections.is_some() || opts.max_connections_per_ip.is_some()
+                        }
+                });
+                if !another_listener_has_limits {
+                    crate::server::limit::unregister_listener(addr);
+                }
+            }
             let mut listeners = self.listeners.write().await;
             let shutdowns = shutdowns
                 .iter()

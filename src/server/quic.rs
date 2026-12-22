@@ -18,6 +18,22 @@ fn try_admit(sem: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
     sem.clone().try_acquire_owned().ok()
 }
 
+/// 取 DNS 报文的 Message ID（前 2 字节大端）。报文不足 2 字节返回 None。
+fn doq_message_id(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+/// 把 DNS 报文的 Message ID 置为 0（RFC 9250 §4.2.1：QUIC 上转出的报文 ID 必须为 0）。
+fn zero_doq_message_id(bytes: &mut [u8]) {
+    if bytes.len() >= 2 {
+        bytes[0] = 0;
+        bytes[1] = 0;
+    }
+}
+
 pub fn serve(
     socket: net::UdpSocket,
     handler: DnsHandle,
@@ -187,11 +203,34 @@ pub fn serve(
 
                         log::debug!("Received bytes {} from {src_addr} {bytes:?}", bytes.len());
 
+                        // 🔐 编号 65：RFC 9250 §4.2.1 — DoQ 上的 DNS 报文 Message ID 必须为 0。
+                        // §4.3.3 把收到非 0 Message ID 列为协议错误。内嵌库的
+                        // `QuicStream::receive` 有这道校验，但服务端用 `receive_bytes` 绕过了它。
+                        if let Some(id) = doq_message_id(&bytes)
+                            && id != 0
+                        {
+                            log::warn!(
+                                "DoQ query with non-zero Message ID {id} from {src_addr}; rejecting the substream per RFC 9250"
+                            );
+                            let _ = request_stream.reset(DoqErrorCode::ProtocolError);
+                            let _ = request_stream.stop(DoqErrorCode::ProtocolError);
+                            return;
+                        }
+
                         let req_message = SerialMessage::binary(bytes, src_addr, Protocol::Quic);
                         let res_message = handler.send(req_message).await;
 
-                        if let Err(err) = match res_message.try_into() {
-                            Ok(buffer) => request_stream.send_bytes(buffer).await,
+                        let res_buffer = <Vec<u8>>::try_from(res_message);
+                        if let Err(err) = match res_buffer {
+                            Ok(mut buffer) => {
+                                // 🔐 编号 65：转出到 DoQ 的报文 Message ID 必须为 0（RFC 9250）。
+                                // 合规请求回的响应本来就是 0；内部生成的应答（FORMERR / REFUSED 等）
+                                // 可能带原 ID，在这里统一置 0（双保险）。
+                                zero_doq_message_id(&mut buffer);
+                                request_stream
+                                    .send_bytes(bytes::Bytes::from(buffer))
+                                    .await
+                            }
                             Err(err) => Err(err),
                         } {
                             log::trace!("quic stream processing failed from {src_addr}: {err}");
@@ -235,5 +274,29 @@ mod tests {
         assert!(try_admit(&sem).is_none());
         drop(permits.pop().expect("至少有一个许可"));
         assert!(try_admit(&sem).is_some(), "子流任务结束后许可必须归还");
+    }
+
+    #[test]
+    fn doq_message_id_reads_first_two_bytes_big_endian() {
+        assert_eq!(doq_message_id(&[0x12, 0x34, 0x01, 0x00]), Some(0x1234));
+        assert_eq!(doq_message_id(&[0x00, 0x00, 0x01, 0x00]), Some(0));
+        assert_eq!(doq_message_id(&[0x12]), None);
+        assert_eq!(doq_message_id(&[]), None);
+    }
+
+    #[test]
+    fn zero_doq_message_id_clears_first_two_bytes_only() {
+        let mut buf = vec![0x12, 0x34, 0x01, 0x00, 0xAA];
+        zero_doq_message_id(&mut buf);
+        assert_eq!(buf, vec![0x00, 0x00, 0x01, 0x00, 0xAA]);
+
+        // 不足 2 字节不得 panic，也不得改写原有字节。
+        let mut tiny = vec![0xAB];
+        zero_doq_message_id(&mut tiny);
+        assert_eq!(tiny, vec![0xAB]);
+
+        let mut empty: Vec<u8> = Vec::new();
+        zero_doq_message_id(&mut empty);
+        assert!(empty.is_empty());
     }
 }

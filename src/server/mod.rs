@@ -104,18 +104,38 @@ pub fn serve(
     let has_listener_limits =
         opts.max_connections.is_some() || opts.max_connections_per_ip.is_some();
     let is_udp_listener = matches!(bind_addr_config, BindAddrConfig::Udp(_));
-    if has_listener_limits && is_udp_listener {
-        crate::log::warn!(
-            "listener {} is a UDP listener; per-listener connection limits (max-connections / max-connections-per-ip) do not apply to UDP (connectionless) and are ignored",
-            bind_addr_config.sock_addr()
-        );
-    }
-    if has_listener_limits && !is_udp_listener {
+    if is_udp_listener {
+        if has_listener_limits {
+            crate::log::warn!(
+                "listener {} is a UDP listener; per-listener connection limits (max-connections / max-connections-per-ip) do not apply to UDP (connectionless) and are ignored",
+                bind_addr_config.sock_addr()
+            );
+        }
+        // 🔐 编号 64：UDP 不得碰限额表（不登记也不注销）—— 同端口可能有一个 TCP 监听，
+        // 把它的条目删掉会让 TCP 限额失效。
+    } else if has_listener_limits {
         crate::server::limit::register_listener(
             bind_addr_config.sock_addr(),
             opts.max_connections,
             opts.max_connections_per_ip,
         );
+    } else {
+        // 🔐 编号 64：配置里不再有逐监听覆盖选项 -> 注销该地址可能残留的旧条目。
+        // 同地址可能同时有另一协议族的监听（如 DoT/TCP 与 DoQ/UDP 共用 853）：
+        // 若对方仍带逐监听限额，不能误删它正在使用的条目。
+        let addr = bind_addr_config.sock_addr();
+        let another_listener_has_limits = cfg.binds().iter().any(|b| {
+            b != bind_addr_config
+                && b.sock_addr() == addr
+                && !matches!(b, BindAddrConfig::Udp(_))
+                && {
+                    let o = b.server_opts();
+                    o.max_connections.is_some() || o.max_connections_per_ip.is_some()
+                }
+        });
+        if !another_listener_has_limits {
+            crate::server::limit::unregister_listener(addr);
+        }
     }
 
     use crate::rustls::TlsServerCertResolver;
@@ -148,6 +168,8 @@ pub fn serve(
         // 🔐 P2-1 配套：自签名证书自动生成（对齐 C 版 bind-cert-generate 三态语义）。
         // auto（未配置）= 证书与私钥路径**都**未配置时生成到默认位置；yes = 强制生成；
         // no = 不生成。
+        // 🔐 编号 4：与降权前 `ensure_cert_for_binds` 共用 `cert_gen::should_generate`，
+        // 避免两处三态判定分叉（监听自身路径优先，缺省时回退全局路径）。
         //
         // 🔐 编号 41：判据原来用 `||`（任意一个缺失就生成），并在后面把两个路径双双覆盖为
         // 生成路径 —— 用户写了 `bind-cert-file` 却忘了写 `bind-cert-key-file` 时，配置的
@@ -159,8 +181,11 @@ pub fn serve(
         // 用户会看到「配了证书但缺私钥」。唯一例外是显式 `bind-cert-generate yes`：
         // 用户明确要求生成，就照办。
         let mut generated_paths: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
-        let both_missing = certificate_file.is_none() && certificate_key_file.is_none();
-        if (both_missing || generate == Some(true)) && generate != Some(false) {
+        if crate::cert_gen::should_generate(
+            certificate_file.is_some(),
+            certificate_key_file.is_some(),
+            generate,
+        ) {
             let cert_path = cert_dir.join("smartdns-cert.pem");
             let key_path = cert_dir.join("smartdns-key.pem");
             match crate::cert_gen::generate_self_signed_chain(
@@ -826,26 +851,34 @@ mod alt_svc_h3_port_tests {
 
 #[cfg(test)]
 mod cert_config_tests {
+    use crate::cert_gen::should_generate;
+
     /// 🔐 编号 41：只配了证书、没配私钥时，必须报错而不是悄悄换成自签证书。
-    /// 这里直接验证判据逻辑：both_missing 为 false 时不应进入生成分支。
+    /// 🔐 编号 4：直接验证两处共用的 `should_generate`（auto = None）。
     #[test]
     fn half_configured_certificate_is_not_treated_as_both_missing() {
         // 只配证书
-        let cert: Option<&str> = Some("/etc/ssl/my.pem");
-        let key: Option<&str> = None;
-        let both_missing = cert.is_none() && key.is_none();
-        assert!(!both_missing, "只配了一半不能算「两者都缺失」");
+        assert!(
+            !should_generate(true, false, None),
+            "只配了一半不能自动生成"
+        );
 
         // 只配私钥
-        let cert: Option<&str> = None;
-        let key: Option<&str> = Some("/etc/ssl/my.key");
-        let both_missing = cert.is_none() && key.is_none();
-        assert!(!both_missing, "只配了一半不能算「两者都缺失」");
+        assert!(
+            !should_generate(false, true, None),
+            "只配了一半不能自动生成"
+        );
 
         // 都没配
-        let cert: Option<&str> = None;
-        let key: Option<&str> = None;
-        let both_missing = cert.is_none() && key.is_none();
-        assert!(both_missing, "两者都缺失时才应自动生成");
+        assert!(
+            should_generate(false, false, None),
+            "两者都缺失时才应自动生成"
+        );
+
+        // 都配了
+        assert!(
+            !should_generate(true, true, None),
+            "两者都齐备时不应自动生成"
+        );
     }
 }

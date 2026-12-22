@@ -94,28 +94,28 @@ pub fn routes() -> axum::Router<Arc<ServeState>> {
         .version(crate::BUILD_VERSION)
         .build();
 
+    // 浏览器直接打开 `/api/docs` 时不会带 `Authorization: Bearer` 头，给文档路由挂鉴权
+    // 会让页面永远 401（2026-09-15 审计提交 a9cd8da 顺手套上的）。文档页与
+    // `/api/openapi.json` 只是静态接口清单，不含运行数据与口令；业务接口的口令保护仍由
+    // `api_routes()` 末尾的 `route_layer` 保持不变。
     let router = {
         cfg_if! {
             if #[cfg(feature = "swagger-ui-cdn")]
             {
-                router.merge(
-                    openapi::swagger_cdn("/api/docs", "/api/openapi.json", openapi, None)
-                        .route_layer(middleware::from_fn(api_auth_middleware)),
-                )
+                router.merge(openapi::swagger_cdn("/api/docs", "/api/openapi.json", openapi, None))
             }
             else if #[cfg(feature = "swagger-ui-embed")]
             {
                 use utoipa_swagger_ui::{Config, SwaggerUi};
                 router.merge(
-                    (SwaggerUi::new("/api/docs")
+                    SwaggerUi::new("/api/docs")
                         .config(
                             Config::default()
                                 .show_extensions(true)
                                 .show_common_extensions(true)
                                 .use_base_layout(),
                         )
-                        .url("/api/openapi.json", openapi))
-                        .route_layer(middleware::from_fn(api_auth_middleware)),
+                        .url("/api/openapi.json", openapi),
                 )
             } else {
                 router

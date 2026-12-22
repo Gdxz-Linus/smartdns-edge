@@ -63,6 +63,10 @@ async fn process(
     addr: SocketAddr,
     query_param: Option<QueryParam>,
 ) -> Result<(&'static str, Bytes), ApiError> {
+    // RFC 8484 §4.2 只定义了 `application/dns-message` 一种响应类型。POST 必须在
+    // `req.into_body()` 消耗请求前记录方法；GET 的 Cloudflare JSON 视图另有分支。
+    let is_post = req.method() == axum::http::Method::POST;
+
     // 🔐 13-⑥：如果请求来自**可信反向代理**，算出真实客户端地址。
     //
     // 这个值接下来会被放进 `SerialMessage`，最终成为 `DnsRequest` 上的
@@ -220,8 +224,9 @@ async fn process(
         SerialMessage::Bytes(bytes, ..) => bytes.get(3).is_some_and(|b| b & 0x10 != 0),
     };
 
+    let return_binary = should_return_binary(accepts_dns_message, is_post);
     let res_msg = state.dns_handle.send(req_msg).await;
-    finish(state, res_msg, accepts_dns_message, client_cd).await
+    finish(state, res_msg, return_binary, client_cd).await
 }
 
 /// 把一次已发出的查询收敛成 `(Content-Type, body)`。
@@ -336,6 +341,14 @@ fn accepts_dns_message(accept: &str) -> bool {
             .to_ascii_lowercase();
         media == DNS_MESSAGE || media == "*/*"
     })
+}
+
+/// POST `/dns-query` 一律返回 `application/dns-message` 二进制（RFC 8484 §4.2）。
+///
+/// 只按 `Accept` 判断会把不带 `Accept`（或显式写 `application/json`）的标准 POST
+/// 客户端退回 JSON；GET 的 Cloudflare JSON 视图由 `process` 中单独分支保留。
+fn should_return_binary(accepts_dns_message: bool, is_post: bool) -> bool {
+    accepts_dns_message || is_post
 }
 
 /// 🔐 编号 49：DNS 报文的最大长度（与 POST 分支的 64 KB 物理截断保持一致）。
@@ -491,7 +504,9 @@ mod tests {
     use crate::libdns::proto::rr::{DNSClass, RecordType};
     // ⚠️ 必须显式导入：本模块里的 `DnsResponse` 是 DoH **JSON 结构体**，
     // 而 `crate::dns::DnsResponse`（同名）是内部的响应类型，两者不是一个东西。
-    use super::{DnsResponse, QueryParam, accepts_dns_message, decode_dns_param};
+    use super::{
+        DnsResponse, QueryParam, accepts_dns_message, decode_dns_param, should_return_binary,
+    };
 
     #[test]
     fn record_type_text_is_case_insensitive() {
@@ -553,6 +568,28 @@ mod tests {
                 "{accept:?} 不该被认成支持 application/dns-message"
             );
         }
+    }
+
+    #[test]
+    fn should_return_binary_for_post_regardless_of_accept() {
+        // RFC 8484 §4.2 只定义了 application/dns-message：
+        // POST 不带 Accept 或显式要求 JSON，也都必须回二进制。
+        assert!(
+            should_return_binary(false, true),
+            "POST 不带 Accept 必须回二进制"
+        );
+        assert!(
+            should_return_binary(true, true),
+            "POST 明确要求 DNS 报文也必须回二进制"
+        );
+        assert!(
+            !should_return_binary(false, false),
+            "GET 未要求 DNS 报文时必须保留 JSON 视图"
+        );
+        assert!(
+            should_return_binary(true, false),
+            "GET 明确要求 DNS 报文时必须回二进制"
+        );
     }
 
     // ================= 🔐 问题 33：RFC 8484 `?dns=` 解码 =================

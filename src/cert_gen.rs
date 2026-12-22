@@ -17,6 +17,9 @@ use crate::log::info;
 const DEFAULT_VALIDITY_DAYS: i64 = 390;
 const ROOT_CA_VALIDITY_DAYS: i64 = 3650;
 
+/// `bind-cert-validity-days` 的最小有效值。
+pub const MIN_CERT_VALIDITY_DAYS: i64 = 1;
+
 /// 组装 SAN 列表：smartdns + 主机名 + server-name + 全部网卡地址（对齐 C 版 generate_cert_san）。
 fn collect_san(
     server_name: Option<&str>,
@@ -196,10 +199,21 @@ fn write_private_key(path: &std::path::Path, contents: &str) -> Result<(), Strin
 /// 这里用 `i64::try_from` 并在越界时夹取 + 告警。
 pub const MAX_CERT_VALIDITY_DAYS: i64 = 36500;
 
-/// 把配置里的有效天数转成 rcgen 要的 `i64`，越界时夹到 `MAX_CERT_VALIDITY_DAYS`。
+/// 把配置里的有效天数转成 rcgen 要的 `i64`。
+///
+/// 🔐 编号 7：`0` 不再当合法值 —— 它会让证书 `not_after = 现在 + 0 天`（生成即过期，
+/// 客户端校验必然失败），而配置自检照样通过。
+/// 现在 `0` 与「超出上限」同一口径：告警并按默认值 `DEFAULT_VALIDITY_DAYS`（390 天）处理；
+/// 超出上限仍夹到 `MAX_CERT_VALIDITY_DAYS`（36500 天）。
 pub fn validity_days_to_i64(days: u64) -> i64 {
     match i64::try_from(days) {
-        Ok(v) if v <= MAX_CERT_VALIDITY_DAYS => v,
+        Ok(v) if (MIN_CERT_VALIDITY_DAYS..=MAX_CERT_VALIDITY_DAYS).contains(&v) => v,
+        Ok(0) => {
+            crate::log::warn!(
+                "the value 0 of bind-cert-validity-days is not valid (must be {MIN_CERT_VALIDITY_DAYS}..={MAX_CERT_VALIDITY_DAYS}); {DEFAULT_VALIDITY_DAYS} days is applied"
+            );
+            DEFAULT_VALIDITY_DAYS
+        }
         _ => {
             crate::log::warn!(
                 "the value {days} of bind-cert-validity-days is out of range; {MAX_CERT_VALIDITY_DAYS} days (100 years) is applied"
@@ -207,6 +221,23 @@ pub fn validity_days_to_i64(days: u64) -> i64 {
             MAX_CERT_VALIDITY_DAYS
         }
     }
+}
+
+/// `bind-cert-generate` 三态语义的唯一判定出口。
+///
+/// * `auto`（未配置，`None`）：证书与私钥路径**都**未配置时才生成；
+/// * `yes`（`Some(true)`）：强制生成；
+/// * `no`（`Some(false)`）：不生成。
+///
+/// 🔐 编号 4：降权前（`ensure_cert_for_binds`）与监听侧（`create_cert_resolver`）以前各写一套
+/// 条件（前者不看 `yes`、也不看全局证书路径），同「配齐证书 + 写 yes」时两边结论相反：
+/// 降权前不生成，降权后监听侧才去生成（通常无写权限而失败，或自签证书覆盖用户证书）。
+/// 两处都调用本函数，不再分叉。
+pub fn should_generate(has_cert: bool, has_key: bool, generate: Option<bool>) -> bool {
+    if generate == Some(false) {
+        return false;
+    }
+    (!has_cert && !has_key) || generate == Some(true)
 }
 
 /// 生成自签证书链。文件已存在时直接返回（幂等，不覆盖用户文件）。
@@ -301,18 +332,15 @@ pub fn generate_self_signed_chain(
 /// 生成目录（配置文件所在目录）往往只有 root 可写——降权后生成会 Permission denied
 /// （WSL 真机实测暴露）。C 版同样在降权前生成（smartdns.c 的启动序列）。
 ///
-/// 判定：存在 TLS/HTTPS 监听 && generate != Some(false) && (证书路径或私钥路径缺失)
+/// 判定：存在 TLS/HTTPS/H3/QUIC 监听，且任一监听满足 `should_generate(...)`
 /// → 生成到 conf_dir/smartdns-cert.pem 与 conf_dir/smartdns-key.pem。
-/// create_cert_resolver 在路径仍缺失时会使用同一路径（两边对齐）。
+/// 与监听侧 `create_cert_resolver` 共用同一判定（编号 4，含全局证书路径的 fallback）。
 pub fn ensure_cert_for_binds(
     cfg: &crate::dns_conf::RuntimeConfig,
     target_uid: Option<u32>,
     target_gid: Option<u32>,
 ) {
     let generate = cfg.bind_cert_generate;
-    if generate == Some(false) {
-        return;
-    }
     let has_tls_bind = cfg.binds().iter().any(|b| {
         matches!(
             b,
@@ -325,6 +353,8 @@ pub fn ensure_cert_for_binds(
     if !has_tls_bind {
         return;
     }
+    let global_cert = cfg.bind_cert_file().is_some();
+    let global_key = cfg.bind_cert_key_file().is_some();
     let need_generate = cfg.binds().iter().any(|b| {
         let ssl = match b {
             crate::config::BindAddrConfig::Tls(x) => Some(&x.ssl_config),
@@ -334,7 +364,11 @@ pub fn ensure_cert_for_binds(
             _ => None,
         };
         match ssl {
-            Some(ssl) => ssl.certificate.is_none() || ssl.certificate_key.is_none(),
+            Some(ssl) => {
+                let has_cert = ssl.certificate.is_some() || global_cert;
+                let has_key = ssl.certificate_key.is_some() || global_key;
+                should_generate(has_cert, has_key, generate)
+            }
             None => false,
         }
     });
@@ -445,5 +479,89 @@ mod validity_tests {
         assert_eq!(validity_days_to_i64(36500), 36500);
         assert_eq!(validity_days_to_i64(36501), 36500);
         assert_eq!(validity_days_to_i64(u64::MAX), 36500);
+    }
+
+    /// 🔐 编号 7：`bind-cert-validity-days 0` 生成立即过期证书 —— 改为告警并夹到默认 390 天。
+    #[test]
+    fn validity_days_zero_falls_back_to_default() {
+        assert_eq!(validity_days_to_i64(0), DEFAULT_VALIDITY_DAYS);
+        assert_eq!(DEFAULT_VALIDITY_DAYS, 390);
+    }
+}
+
+#[cfg(test)]
+mod generate_decision_tests {
+    use super::*;
+
+    #[test]
+    fn should_generate_matches_the_documented_three_state_semantics() {
+        // auto（None）：两者都缺失才生成
+        assert!(should_generate(false, false, None));
+        assert!(!should_generate(true, false, None));
+        assert!(!should_generate(false, true, None));
+        assert!(!should_generate(true, true, None));
+        // yes：强制生成
+        assert!(should_generate(true, true, Some(true)));
+        assert!(should_generate(false, false, Some(true)));
+        // no：不生成
+        assert!(!should_generate(false, false, Some(false)));
+        assert!(!should_generate(true, true, Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod ensure_cert_tests {
+    use super::*;
+
+    /// 🔐 编号 4：配齐证书路径 + `bind-cert-generate yes` 时，降权前必须生成。
+    ///
+    /// 修复前 `ensure_cert_for_binds` 只看「证书或私钥有没有配」，不看 `yes`，配齐了直接 return；
+    /// 修复后它用 `should_generate`，`yes` 时照样生成。
+    #[test]
+    fn ensure_cert_for_binds_generates_when_forced_with_paths_configured() {
+        let dir = std::env::temp_dir().join(format!("smartdns-cert-forced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                "bind-tls 127.0.0.1:0 -ssl-certificate cert.pem -ssl-certificate-key key.pem\n",
+                "bind-cert-generate yes\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::dns_conf::RuntimeConfig::load(Some(dir.clone()), Some(&conf));
+        ensure_cert_for_binds(&cfg, None, None);
+
+        assert!(
+            dir.join("smartdns-cert.pem").exists() && dir.join("smartdns-key.pem").exists(),
+            "配齐证书路径并写 bind-cert-generate yes 时，降权前必须生成证书"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 🔐 编号 4 对照：配齐证书路径、未写 `bind-cert-generate`（auto）时不得自动生成。
+    #[test]
+    fn ensure_cert_for_binds_does_not_generate_when_paths_configured_auto() {
+        let dir = std::env::temp_dir().join(format!("smartdns-cert-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            "bind-tls 127.0.0.1:0 -ssl-certificate cert.pem -ssl-certificate-key key.pem\n",
+        )
+        .unwrap();
+
+        let cfg = crate::dns_conf::RuntimeConfig::load(Some(dir.clone()), Some(&conf));
+        ensure_cert_for_binds(&cfg, None, None);
+
+        assert!(
+            !dir.join("smartdns-cert.pem").exists() && !dir.join("smartdns-key.pem").exists(),
+            "配齐证书路径且未写 bind-cert-generate 时，auto 语义不得自动生成证书"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
