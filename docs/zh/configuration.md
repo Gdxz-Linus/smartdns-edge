@@ -28,7 +28,7 @@
 | bind-cert-key-file | SSL证书KEY文件路径 | smartdns-key.pem | 合法路径字符串 | bind-cert-key-file key.pem |
 | bind-cert-key-pass | SSL证书KEY文件密码（私钥为 PKCS#8 加密格式时用于解密；全局一个，作用于全部加密监听） | 无 | 字符串 | bind-cert-key-pass password |
 | bind-cert-generate | 未配置证书时是否自动生成自签名证书链 | auto | auto（证书与私钥路径都未配置时生成）\|yes\|no | bind-cert-generate auto |
-| bind-cert-validity-days | 自动生成的服务器证书有效期（天） | 390 | 整数，上限 36500 天（100 年）。超出上限会在启动时告警并夹到 36500 | bind-cert-validity-days 390 |
+| bind-cert-validity-days | 自动生成的服务器证书有效期（天） | 390 | 整数 1~36500 天（上限 100 年）。写 0 或超出上限会在启动时告警：写 0 按默认值 390 天处理，超出上限夹到 36500 天 | bind-cert-validity-days 390 |
 | bind-cert-san | 自动生成证书时追加的名称条目（可重复；写 IP 则生成 IP 类型 SAN） | 无 | 域名或 IP，可重复 | bind-cert-san dns.test |
 | server-name | DNS 服务器名称 | 操作系统主机名 / smartdns | 符合主机名规格的字符串 | server-name smartdns |
 | cache-size | 域名结果缓存个数 | 512 | 大于等于 0 的数字（0 表示关闭缓存）。<br />缓存内部分为 64 个分片，**实际容量会向上取整到 64 的倍数**，启动日志会打印实际值 | cache-size 512 |

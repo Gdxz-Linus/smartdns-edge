@@ -28,7 +28,7 @@
 | bind-cert-key-file | SSL Certificate key file path | smartdns-key.pem | path | bind-cert-key-file key.pem |
 | bind-cert-key-pass | SSL Certificate key file password (used to decrypt a PKCS#8-encrypted private key; one global passphrase, applies to all encrypted listeners) | None | string | bind-cert-key-pass password |
 | bind-cert-generate | Whether to auto-generate a self-signed certificate chain when no certificate is configured | auto | auto (generated when both cert and key paths are unset)\|yes\|no | bind-cert-generate auto |
-| bind-cert-validity-days | Validity period (days) of the auto-generated server certificate | 390 | integer, capped at 36500 days (100 years). Values above the cap are logged and clamped to 36500 at startup | bind-cert-validity-days 390 |
+| bind-cert-validity-days | Validity period (days) of the auto-generated server certificate | 390 | integer 1~36500 days (up to 100 years). Writing 0 or a value above the cap is logged at startup: 0 falls back to the default 390 days, values above the cap are clamped to 36500 | bind-cert-validity-days 390 |
 | bind-cert-san | Extra name entries added to the auto-generated certificate (repeatable; an IP value produces an IP-type SAN) | None | domain or IP, repeatable | bind-cert-san dns.test |
 | server-name | DNS name | host name / smartdns | any string like hostname | server-name smartdns |
 | cache-size | Domain name result cache number | 512 | Integer ≥ 0 (0 disables the cache).<br />The cache is split into 64 shards, so the **effective capacity is rounded up to a multiple of 64**; the actual value is printed in the startup log | cache-size 65536 |
