@@ -86,7 +86,7 @@ pub fn is_initd() -> bool {
 mod problem_45_tests {
     /// 🔐 问题 45：OpenWrt 支持必须已被移除 —— 不能再有任何 procd 专用脚本被安装。
     ///
-    /// 原先 `initd/openwrt/files/etc/init.d/smartdns-rs` 是一份把 `uci` 取值**直接拼进**
+    /// 原先 `initd/openwrt/files/etc/init.d/smartdns-edge` 是一份把 `uci` 取值**直接拼进**
     /// 配置行的脚本：取值里含空格/换行/单引号即可凭空插入任意配置项。既然 OpenWrt 本就
     /// 不在支持范围（正式支持仅 Windows/Linux/macOS/Docker），整份脚本直接删掉最干净。
     ///

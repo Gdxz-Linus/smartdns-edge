@@ -305,14 +305,16 @@ impl Decodable for DhcpOptions {
     fn decode(decoder: &mut Decoder<'_>) -> DecodeResult<Self> {
         // represented as a vector in the actual message
         let mut opts = HashMap::new();
-        // should we error the whole parser if we fail to parse an
-        // option or just stop parsing options? -- here we will just stop
-        while let Ok(opt) = DhcpOption::decode(decoder) {
+        // 框架层解不动（截断/长度越界）就报错；
+        // 单项内容解码失败仍由 `Opt::as_option` 降级为 `Unknown` 并继续。
+        loop {
+            if decoder.buffer().is_empty() {
+                break;
+            }
+            let opt = DhcpOption::decode(decoder)?;
             // we throw away PAD bytes here
             match opt {
-                DhcpOption::End => {
-                    break;
-                }
+                DhcpOption::End => break,
                 DhcpOption::Pad => {}
                 _ => {
                     opts.insert(OptionCode::from(&opt), opt);
@@ -517,7 +519,10 @@ fn decode_inner(
     Ok(match code {
         OptionCode::Pad => Pad,
         OptionCode::SubnetMask => SubnetMask(decoder.read_ipv4(len)?),
-        OptionCode::TimeOffset => TimeOffset(decoder.read_i32()?),
+        OptionCode::TimeOffset => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            TimeOffset(dec.read_i32()?)
+        }
         OptionCode::Router => Router(decoder.read_ipv4s(len)?),
         OptionCode::TimeServer => TimeServer(decoder.read_ipv4s(len)?),
         OptionCode::NameServer => NameServer(decoder.read_ipv4s(len)?),
@@ -528,18 +533,36 @@ fn decode_inner(
         OptionCode::ImpressServer => ImpressServer(decoder.read_ipv4s(len)?),
         OptionCode::ResourceLocationServer => ResourceLocationServer(decoder.read_ipv4s(len)?),
         OptionCode::Hostname => Hostname(decoder.read_string(len)?),
-        OptionCode::BootFileSize => BootFileSize(decoder.read_u16()?),
+        OptionCode::BootFileSize => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BootFileSize(dec.read_u16()?)
+        }
         OptionCode::MeritDumpFile => MeritDumpFile(decoder.read_string(len)?),
         OptionCode::DomainName => DomainName(decoder.read_string(len)?),
         OptionCode::SwapServer => SwapServer(decoder.read_ipv4(len)?),
         OptionCode::RootPath => RootPath(decoder.read_string(len)?),
         OptionCode::ExtensionsPath => ExtensionsPath(decoder.read_string(len)?),
-        OptionCode::IpForwarding => IpForwarding(decoder.read_bool()?),
-        OptionCode::NonLocalSrcRouting => NonLocalSrcRouting(decoder.read_bool()?),
+        OptionCode::IpForwarding => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            IpForwarding(dec.read_bool()?)
+        }
+        OptionCode::NonLocalSrcRouting => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            NonLocalSrcRouting(dec.read_bool()?)
+        }
         OptionCode::PolicyFilter => PolicyFilter(decoder.read_pair_ipv4s(len)?),
-        OptionCode::MaxDatagramSize => MaxDatagramSize(decoder.read_u16()?),
-        OptionCode::DefaultIpTtl => DefaultIpTtl(decoder.read_u8()?),
-        OptionCode::PathMtuAgingTimeout => PathMtuAgingTimeout(decoder.read_u32()?),
+        OptionCode::MaxDatagramSize => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            MaxDatagramSize(dec.read_u16()?)
+        }
+        OptionCode::DefaultIpTtl => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            DefaultIpTtl(dec.read_u8()?)
+        }
+        OptionCode::PathMtuAgingTimeout => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            PathMtuAgingTimeout(dec.read_u32()?)
+        }
         OptionCode::PathMtuPlateauTable => PathMtuPlateauTable({
             decoder
                 .read_slice(len)?
@@ -547,20 +570,53 @@ fn decode_inner(
                 .map(|num| u16::from_be_bytes([num[0], num[1]]))
                 .collect()
         }),
-        OptionCode::InterfaceMtu => InterfaceMtu(decoder.read_u16()?),
-        OptionCode::AllSubnetsLocal => AllSubnetsLocal(decoder.read_bool()?),
+        OptionCode::InterfaceMtu => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            InterfaceMtu(dec.read_u16()?)
+        }
+        OptionCode::AllSubnetsLocal => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            AllSubnetsLocal(dec.read_bool()?)
+        }
         OptionCode::BroadcastAddr => BroadcastAddr(decoder.read_ipv4(len)?),
-        OptionCode::PerformMaskDiscovery => PerformMaskDiscovery(decoder.read_bool()?),
-        OptionCode::MaskSupplier => MaskSupplier(decoder.read_bool()?),
-        OptionCode::PerformRouterDiscovery => PerformRouterDiscovery(decoder.read_bool()?),
+        OptionCode::PerformMaskDiscovery => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            PerformMaskDiscovery(dec.read_bool()?)
+        }
+        OptionCode::MaskSupplier => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            MaskSupplier(dec.read_bool()?)
+        }
+        OptionCode::PerformRouterDiscovery => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            PerformRouterDiscovery(dec.read_bool()?)
+        }
         OptionCode::RouterSolicitationAddr => RouterSolicitationAddr(decoder.read_ipv4(len)?),
         OptionCode::StaticRoutingTable => StaticRoutingTable(decoder.read_pair_ipv4s(len)?),
-        OptionCode::TrailerEncapsulated => TrailerEncapsulated(decoder.read_bool()?),
-        OptionCode::ArpCacheTimeout => ArpCacheTimeout(decoder.read_u32()?),
-        OptionCode::EthernetEncapsulation => EthernetEncapsulation(decoder.read_bool()?),
-        OptionCode::DefaultTcpTtl => DefaultIpTtl(decoder.read_u8()?),
-        OptionCode::TcpKeepaliveInterval => TcpKeepaliveInterval(decoder.read_u32()?),
-        OptionCode::TcpKeepaliveGarbage => TcpKeepaliveGarbage(decoder.read_bool()?),
+        OptionCode::TrailerEncapsulated => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            TrailerEncapsulated(dec.read_bool()?)
+        }
+        OptionCode::ArpCacheTimeout => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            ArpCacheTimeout(dec.read_u32()?)
+        }
+        OptionCode::EthernetEncapsulation => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            EthernetEncapsulation(dec.read_bool()?)
+        }
+        OptionCode::DefaultTcpTtl => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            DefaultTcpTtl(dec.read_u8()?)
+        }
+        OptionCode::TcpKeepaliveInterval => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            TcpKeepaliveInterval(dec.read_u32()?)
+        }
+        OptionCode::TcpKeepaliveGarbage => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            TcpKeepaliveGarbage(dec.read_bool()?)
+        }
         OptionCode::NisDomain => NisDomain(decoder.read_string(len)?),
         OptionCode::NisServers => NisServers(decoder.read_ipv4s(len)?),
         OptionCode::NtpServers => NtpServers(decoder.read_ipv4s(len)?),
@@ -569,14 +625,26 @@ fn decode_inner(
         OptionCode::NetBiosDatagramDistributionServer => {
             NetBiosDatagramDistributionServer(decoder.read_ipv4s(len)?)
         }
-        OptionCode::NetBiosNodeType => NetBiosNodeType(decoder.read_u8()?.into()),
+        OptionCode::NetBiosNodeType => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            NetBiosNodeType(dec.read_u8()?.into())
+        }
         OptionCode::NetBiosScope => NetBiosScope(decoder.read_string(len)?),
         OptionCode::XFontServer => XFontServer(decoder.read_ipv4s(len)?),
         OptionCode::XDisplayManager => XDisplayManager(decoder.read_ipv4s(len)?),
         OptionCode::RequestedIpAddress => RequestedIpAddress(decoder.read_ipv4(len)?),
-        OptionCode::AddressLeaseTime => AddressLeaseTime(decoder.read_u32()?),
-        OptionCode::OptionOverload => OptionOverload(decoder.read_u8()?),
-        OptionCode::MessageType => MessageType(decoder.read_u8()?.into()),
+        OptionCode::AddressLeaseTime => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            AddressLeaseTime(dec.read_u32()?)
+        }
+        OptionCode::OptionOverload => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            OptionOverload(dec.read_u8()?)
+        }
+        OptionCode::MessageType => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            MessageType(dec.read_u8()?.into())
+        }
         OptionCode::ServerIdentifier => ServerIdentifier(decoder.read_ipv4(len)?),
         OptionCode::ParameterRequestList => ParameterRequestList(
             decoder
@@ -586,9 +654,18 @@ fn decode_inner(
                 .collect(),
         ),
         OptionCode::Message => Message(decoder.read_string(len)?),
-        OptionCode::MaxMessageSize => MaxMessageSize(decoder.read_u16()?),
-        OptionCode::Renewal => Renewal(decoder.read_u32()?),
-        OptionCode::Rebinding => Rebinding(decoder.read_u32()?),
+        OptionCode::MaxMessageSize => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            MaxMessageSize(dec.read_u16()?)
+        }
+        OptionCode::Renewal => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            Renewal(dec.read_u32()?)
+        }
+        OptionCode::Rebinding => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            Rebinding(dec.read_u32()?)
+        }
         OptionCode::ClassIdentifier => ClassIdentifier(decoder.read_slice(len)?.to_vec()),
         OptionCode::ClientIdentifier => ClientIdentifier(decoder.read_slice(len)?.to_vec()),
         OptionCode::NwipDomainName => NwipDomainName(decoder.read_string(len)?),
@@ -611,7 +688,7 @@ fn decode_inner(
         OptionCode::UserClass => UserClass(decoder.read_slice(len)?.to_vec()),
 
         OptionCode::RapidCommit => {
-            debug_assert!(len == 0);
+            let _ = decoder.read_slice(len)?;
             RapidCommit
         }
         OptionCode::RelayAgentInformation => {
@@ -620,22 +697,32 @@ fn decode_inner(
         }
         OptionCode::BcmsControllerNames => BcmsControllerNames(decoder.read_domains(len)?),
         OptionCode::BcmsControllerAddrs => BcmsControllerAddrs(decoder.read_ipv4s(len)?),
-        OptionCode::ClientLastTransactionTime => ClientLastTransactionTime(decoder.read_u32()?),
+        OptionCode::ClientLastTransactionTime => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            ClientLastTransactionTime(dec.read_u32()?)
+        }
         OptionCode::AssociatedIp => AssociatedIp(decoder.read_ipv4s(len)?),
         OptionCode::ClientSystemArchitecture => {
-            let ty = decoder.read_u16()?;
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            let ty = dec.read_u16()?;
             ClientSystemArchitecture(ty.into())
         }
         OptionCode::ClientNetworkInterface => {
-            debug_assert!(len == 3);
-            ClientNetworkInterface(decoder.read_u8()?, decoder.read_u8()?, decoder.read_u8()?)
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            ClientNetworkInterface(dec.read_u8()?, dec.read_u8()?, dec.read_u8()?)
         }
         OptionCode::ClientMachineIdentifier => {
             ClientMachineIdentifier(decoder.read_slice(len)?.to_vec())
         }
-        OptionCode::Ipv6OnlyPreferred => Ipv6OnlyPreferred(decoder.read_u32()?),
+        OptionCode::Ipv6OnlyPreferred => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            Ipv6OnlyPreferred(dec.read_u32()?)
+        }
         OptionCode::CaptivePortal => CaptivePortal(decoder.read_str(len)?.parse()?),
-        OptionCode::DisableSLAAC => DisableSLAAC(decoder.read_u8()?.try_into()?),
+        OptionCode::DisableSLAAC => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            DisableSLAAC(dec.read_u8()?.try_into()?)
+        }
         OptionCode::SubnetSelection => SubnetSelection(decoder.read_ipv4(len)?),
         OptionCode::DomainSearch => DomainSearch(decoder.read_domains(len)?),
         OptionCode::TFTPServerAddress => TFTPServerAddress(decoder.read_ipv4(len)?),
@@ -649,24 +736,28 @@ fn decode_inner(
             BulkLeaseQueryStatusCode(code, message)
         }
         OptionCode::BulkLeaseQueryBaseTime => {
-            debug_assert!(len == 4);
-            BulkLeaseQueryBaseTime(decoder.read_u32()?)
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeaseQueryBaseTime(dec.read_u32()?)
         }
         OptionCode::BulkLeasQueryStartTimeOfState => {
-            debug_assert!(len == 4);
-            BulkLeasQueryStartTimeOfState(decoder.read_u32()?)
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeasQueryStartTimeOfState(dec.read_u32()?)
         }
         OptionCode::BulkLeaseQueryQueryStartTime => {
-            debug_assert!(len == 4);
-            BulkLeaseQueryQueryStartTime(decoder.read_u32()?)
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeaseQueryQueryStartTime(dec.read_u32()?)
         }
         OptionCode::BulkLeaseQueryQueryEndTime => {
-            debug_assert!(len == 4);
-            BulkLeaseQueryQueryEndTime(decoder.read_u32()?)
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeaseQueryQueryEndTime(dec.read_u32()?)
         }
-        OptionCode::BulkLeaseQueryDhcpState => BulkLeaseQueryDhcpState(decoder.read_u8()?.into()),
+        OptionCode::BulkLeaseQueryDhcpState => {
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeaseQueryDhcpState(dec.read_u8()?.into())
+        }
         OptionCode::BulkLeaseQueryDataSource => {
-            BulkLeaseQueryDataSource(bulk_query::DataSourceFlags::new(decoder.read_u8()?))
+            let mut dec = Decoder::new(decoder.read_slice(len)?);
+            BulkLeaseQueryDataSource(bulk_query::DataSourceFlags::new(dec.read_u8()?))
         }
         OptionCode::ClientFQDN => {
             if len < 3 {
@@ -1757,5 +1848,174 @@ mod tests {
         let res = crate::v4::Message::from_bytes(&bytes);
         assert!(res.is_err(), "corrupted magic cookie must be rejected");
         Ok(())
+    }
+
+    #[test]
+    fn test_frame_level_option_errors_are_rejected() {
+        // option 6 声明 len=10，但只有 2 字节载荷：框架层越界必须报 Err。
+        let input = [53, 1, 2, 6, 10, 1, 2];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&input)).is_err());
+
+        // option 6 只有 code，没有 len：截断头部必须报 Err。
+        let input = [53, 1, 2, 6];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&input)).is_err());
+    }
+
+    #[test]
+    fn test_normal_options_and_end_padding_still_decode() {
+        // 以 End 结尾的正常应答。
+        let input = [53, 1, 2, 255];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::MessageType),
+            Some(&DhcpOption::MessageType(MessageType::Offer))
+        );
+
+        // End 后面的填充字节不再解析，必须保持 Ok。
+        let input = [53, 1, 2, 255, 0, 0];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::MessageType),
+            Some(&DhcpOption::MessageType(MessageType::Offer))
+        );
+    }
+
+    #[test]
+    fn default_tcp_ttl_option_keeps_its_own_code() -> Result<()> {
+        let input = [37u8, 1, 64];
+        let opt = DhcpOption::decode(&mut Decoder::new(&input))?;
+        assert_eq!(opt, DhcpOption::DefaultTcpTtl(64));
+
+        let mut encoded = Vec::new();
+        opt.encode(&mut Encoder::new(&mut encoded))?;
+        assert_eq!(encoded, [37, 1, 64]);
+
+        let input = [23u8, 1, 64];
+        let opt = DhcpOption::decode(&mut Decoder::new(&input))?;
+        assert_eq!(opt, DhcpOption::DefaultIpTtl(64));
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_commit_with_nonzero_len_does_not_panic_and_does_not_shift() {
+        let input = [80u8, 2, 0xaa, 0xbb, 54, 4, 192, 168, 0, 1];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::RapidCommit),
+            Some(&DhcpOption::RapidCommit)
+        );
+        assert_eq!(
+            opts.get(OptionCode::ServerIdentifier),
+            Some(&DhcpOption::ServerIdentifier(Ipv4Addr::new(192, 168, 0, 1)))
+        );
+
+        let input = [80u8, 1, 0xaa];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::RapidCommit),
+            Some(&DhcpOption::RapidCommit)
+        );
+    }
+
+    #[test]
+    fn client_network_interface_wrong_len_is_not_fatal() {
+        let input = [94u8, 4, 1, 2, 3, 9];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::ClientNetworkInterface),
+            Some(&DhcpOption::ClientNetworkInterface(1, 2, 3))
+        );
+
+        // len=2：子解码器读不到所需的 3 字节，decode_inner 返回 Err；
+        // v4 外层按既有 as_option 机制降级为 Unknown，不 panic。
+        let payload = [1u8, 2];
+        let mut dec = Decoder::new(&payload);
+        let res = decode_inner(OptionCode::ClientNetworkInterface, payload.len(), &mut dec);
+        assert!(res.is_err());
+
+        let input = [94u8, 2, 1, 2];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&input)).unwrap();
+        assert!(matches!(
+            opts.get(OptionCode::Unknown(94)),
+            Some(DhcpOption::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn fixed_length_options_consume_declared_len() {
+        let server_id = [54u8, 4, 192, 168, 0, 1];
+        let decode_with_server_id = |option: &[u8]| {
+            let mut input = option.to_vec();
+            input.extend_from_slice(&server_id);
+            DhcpOptions::decode(&mut Decoder::new(&input)).unwrap()
+        };
+        let assert_keeps_server_id = |opts: &DhcpOptions| {
+            assert_eq!(
+                opts.get(OptionCode::ServerIdentifier),
+                Some(&DhcpOption::ServerIdentifier(Ipv4Addr::new(192, 168, 0, 1)))
+            );
+        };
+
+        // Renewal len=5（多 1 字节）。
+        let opts = decode_with_server_id(&[58, 5, 0, 0, 0, 30, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::Renewal),
+            Some(&DhcpOption::Renewal(30))
+        );
+        assert_keeps_server_id(&opts);
+
+        // MessageType len=2（多 1 字节）。
+        let opts = decode_with_server_id(&[53, 2, 2, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::MessageType),
+            Some(&DhcpOption::MessageType(MessageType::Offer))
+        );
+        assert_keeps_server_id(&opts);
+
+        // BootFileSize len=3（多 1 字节）。
+        let opts = decode_with_server_id(&[13, 3, 0x01, 0x02, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::BootFileSize),
+            Some(&DhcpOption::BootFileSize(0x0102))
+        );
+        assert_keeps_server_id(&opts);
+
+        // 四个 BLQ 时间选项 len=5（多 1 字节）必须消费完整 len，后续不错位。
+        let opts = decode_with_server_id(&[152, 5, 0, 0, 0, 7, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::BulkLeaseQueryBaseTime),
+            Some(&DhcpOption::BulkLeaseQueryBaseTime(7))
+        );
+        assert_keeps_server_id(&opts);
+
+        let opts = decode_with_server_id(&[153, 5, 0, 0, 0, 8, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::BulkLeasQueryStartTimeOfState),
+            Some(&DhcpOption::BulkLeasQueryStartTimeOfState(8))
+        );
+        assert_keeps_server_id(&opts);
+
+        let opts = decode_with_server_id(&[154, 5, 0, 0, 0, 9, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::BulkLeaseQueryQueryStartTime),
+            Some(&DhcpOption::BulkLeaseQueryQueryStartTime(9))
+        );
+        assert_keeps_server_id(&opts);
+
+        let opts = decode_with_server_id(&[155, 5, 0, 0, 0, 10, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::BulkLeaseQueryQueryEndTime),
+            Some(&DhcpOption::BulkLeaseQueryQueryEndTime(10))
+        );
+        assert_keeps_server_id(&opts);
+
+        // len 少于所需宽度：RapidCommit 已单独覆盖；这里验证 BLQ 时间选项 len=3
+        // 不 panic、降级为 Unknown 且后续 ServerIdentifier 不错位。
+        let opts = decode_with_server_id(&[152, 3, 0, 0, 0]);
+        assert!(matches!(
+            opts.get(OptionCode::Unknown(152)),
+            Some(DhcpOption::Unknown(_))
+        ));
+        assert_keeps_server_id(&opts);
     }
 }

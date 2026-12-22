@@ -1,7 +1,7 @@
 #!/bin/sh
 
 ### BEGIN INIT INFO
-# Provides:          smartdns
+# Provides:          smartdns-edge
 # Required-Start:    $remote_fs $syslog
 # Required-Stop:     $remote_fs $syslog
 # Default-Start:     2 3 4 5
@@ -11,7 +11,7 @@
 
 PATH=/bin:/usr/bin:/sbin:/usr/sbin
 DESC="smartdns daemon"
-NAME=smartdns-rs
+NAME=smartdns-edge
 DAEMON=/usr/sbin/smartdns
 PIDFILE=/var/run/smartdns.pid
 SCRIPTNAME=/etc/init.d/"$NAME"
@@ -42,7 +42,7 @@ enable)
         log_daemon_msg "Enabling SmartDNS (rc.d links)" "smartdns"
         # 🔐 P2-15：原来 enable/disable 分支只打日志就返回 0 —— service install 调它显示成功，
         # 但 update-rc.d 从未执行，重启后服务不会自启（假成功）。现在真正登记开机自启。
-        if update-rc.d smartdns defaults >/dev/null 2>&1; then
+        if update-rc.d "$NAME" defaults >/dev/null 2>&1; then
             log_end_msg 0
         else
             log_end_msg 1
@@ -52,7 +52,7 @@ enable)
 disable)
         log_daemon_msg "Disabling SmartDNS (rc.d links)" "smartdns"
         # 🔐 P2-15：真正移除 rc.d 链接；-f 必须带（脚本存在时 update-rc.d remove 需要 force）。
-        if update-rc.d -f smartdns remove >/dev/null 2>&1; then
+        if update-rc.d -f "$NAME" remove >/dev/null 2>&1; then
             log_end_msg 0
         else
             log_end_msg 1
@@ -62,7 +62,7 @@ disable)
 status)
         status_of_proc -p $PIDFILE $DAEMON $NAME && exit 0 || exit $?
         ;;
-*)	log_action_msg "Usage: /etc/init.d/cron {start|stop|status|restart|reload|force-reload}"
+*)	log_action_msg "Usage: $0 {start|stop|status|restart|reload|force-reload}"
         exit 2
         ;;
 esac

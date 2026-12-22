@@ -565,7 +565,7 @@ mod tests {
     /// 这条测试要显式做"先写长、再写短"，否则测不出问题。
     ///
     /// ⚠️ 本测试只用**系统临时目录**里的普通文件，不触碰任何真实服务注册
-    /// （服务名 `smartdns-rs` 是编译期常量，无法隔离，因此绝不在这里执行 service 命令）。
+    /// （服务名 `smartdns-edge` 是编译期常量，无法隔离，因此绝不在这里执行 service 命令）。
     #[test]
     fn rewrite_must_truncate_stale_tail() {
         let file_path = std::env::temp_dir().join(format!(

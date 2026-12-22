@@ -20,7 +20,7 @@ cfg_if! {
     }
 }
 
-const SERVICE_FILE_PATH: &str = "/Library/LaunchDaemons/smartdns-rs.plist";
+const SERVICE_FILE_PATH: &str = "/Library/LaunchDaemons/smartdns-edge.plist";
 
 #[inline]
 pub fn create_service_definition() -> ServiceDefinition {
@@ -61,8 +61,30 @@ pub fn create_service_definition() -> ServiceDefinition {
         },
         restart: None,
         status: Some(ServiceCommand {
-            program: launch_ctl.into(),
-            args: vec!["list".into(), SERVICE_NAME.into()],
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    r#"
+if OUT=$(launchctl list "{label}" 2>/dev/null); then
+    printf '%s\n' "$OUT"
+    exit 0
+fi
+if [ -f "{plist}" ]; then
+    echo "installed but not loaded"
+    exit 1
+fi
+printf 'Could not find service "%s" in domain for system\n' "{label}"
+exit 113
+"#,
+                    label = SERVICE_NAME,
+                    plist = SERVICE_FILE_PATH
+                )
+                .lines()
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+            ],
         }),
     };
 

@@ -723,11 +723,23 @@ mod icmp {
         }
     }
 
+    /// 编号 132/133 配套：0.9.1 修了差错包偏移后，差错包（目标不可达/超时）
+    /// 会路由到等待中的请求——它不代表测速成功，按失败处理。
+    pub(super) fn duration_or_timeout(
+        packet: &IcmpPacket,
+        duration: Duration,
+    ) -> Result<Duration, PingError> {
+        if packet.is_echo_reply() {
+            Ok(duration)
+        } else {
+            Err(PingError::Timeout)
+        }
+    }
+
     async fn ping_icmp(seq: u16, pinger: &mut Pinger) -> Result<Duration, PingError> {
         let payload = [0; 56];
         let duration = match pinger.ping(PingSequence(seq), &payload).await {
-            Ok((IcmpPacket::V4(_), dur)) => dur,
-            Ok((IcmpPacket::V6(_), dur)) => dur,
+            Ok((packet, dur)) => duration_or_timeout(&packet, dur)?,
             Err(err) => return Err(err.into()),
         };
         // 🔐 ping 偶发失败：ICMP 的耗时来自 `surge_ping` 内部的两个 `Instant` 相减，
@@ -1660,5 +1672,96 @@ mod tests {
                     .unwrap();
                 assert!(res.duration < Duration::from_secs(5))
             });
+    }
+
+    #[cfg(not(feature = "disable_icmp_ping"))]
+    mod icmp_reply_type {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::time::Duration;
+
+        use socket2::Type;
+        use surge_ping::{IcmpPacket, Icmpv4Packet, Icmpv6Packet};
+
+        use super::super::PingError;
+        use super::super::icmp::duration_or_timeout;
+
+        fn ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+            let total = (20 + payload.len()) as u16;
+            let mut buf = vec![0x45, 0];
+            buf.extend_from_slice(&total.to_be_bytes());
+            buf.extend_from_slice(&[0, 0, 0, 0, 64, 1, 0, 0]);
+            buf.extend_from_slice(&src.octets());
+            buf.extend_from_slice(&dst.octets());
+            buf.extend_from_slice(payload);
+            buf
+        }
+
+        fn decode_ipv4(raw: &[u8]) -> IcmpPacket {
+            let packet = Icmpv4Packet::decode(
+                raw,
+                Type::RAW,
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 1, 20),
+            )
+            .expect("fixture must decode");
+            IcmpPacket::V4(packet)
+        }
+
+        #[test]
+        fn echo_reply_keeps_duration() {
+            let mut icmp = vec![0, 0, 0, 0];
+            icmp.extend_from_slice(&0x1234u16.to_be_bytes());
+            icmp.extend_from_slice(&7u16.to_be_bytes());
+            let raw = ipv4_packet(
+                Ipv4Addr::new(192, 168, 1, 20),
+                Ipv4Addr::new(192, 168, 1, 10),
+                &icmp,
+            );
+            let packet = decode_ipv4(&raw);
+            let expected = Duration::from_millis(12);
+            assert_eq!(duration_or_timeout(&packet, expected).unwrap(), expected);
+        }
+
+        #[test]
+        fn destination_unreachable_is_timeout() {
+            let target = Ipv4Addr::new(8, 8, 8, 8);
+            let us = Ipv4Addr::new(192, 168, 1, 10);
+            let router = Ipv4Addr::new(10, 0, 0, 1);
+
+            let quoted_echo = [8, 0, 0, 0, 0x12, 0x34, 0x00, 0x07];
+            let quoted_ip = ipv4_packet(us, target, &quoted_echo);
+            let mut icmp = vec![3, 1, 0, 0];
+            icmp.extend_from_slice(&[0, 0, 0, 0]);
+            icmp.extend_from_slice(&quoted_ip);
+            let raw = ipv4_packet(router, us, &icmp);
+
+            let packet = decode_ipv4(&raw);
+            assert!(!packet.is_echo_reply());
+            assert!(matches!(
+                duration_or_timeout(&packet, Duration::from_millis(12)),
+                Err(PingError::Timeout)
+            ));
+        }
+
+        #[test]
+        fn ipv6_destination_unreachable_is_timeout() {
+            let target: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+            let us: Ipv6Addr = "2001:db8::1".parse().unwrap();
+            let router: Ipv6Addr = "2001:db8::254".parse().unwrap();
+
+            let mut raw = vec![1, 0, 0, 0, 0, 0, 0, 0];
+            let mut header = vec![0x60, 0, 0, 0, 0, 8, 58, 64];
+            header.extend_from_slice(&us.octets());
+            header.extend_from_slice(&target.octets());
+            raw.extend_from_slice(&header);
+            raw.extend_from_slice(&[128, 0, 0, 0, 0x12, 0x34, 0x00, 0x07]);
+
+            let packet = IcmpPacket::V6(Icmpv6Packet::decode(&raw, router).unwrap());
+            assert!(!packet.is_echo_reply());
+            assert!(matches!(
+                duration_or_timeout(&packet, Duration::from_millis(12)),
+                Err(PingError::Timeout)
+            ));
+        }
     }
 }

@@ -52,4 +52,5 @@ pub fn create_service_definition() -> ServiceDefinition {
     };
 
     ServiceDefinition::new(crate::NAME.to_string(), installer, commands)
+        .without_pre_install_uninstall()
 }

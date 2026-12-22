@@ -5,8 +5,8 @@ use std::{io, path::Path};
 
 use super::*;
 
-const SERVICE_FILE_PATH: &str = "/lib/systemd/system/smartdns-rs.service";
-const SERVICE_FILE: &str = include_str!("files/lib/systemd/system/smartdns-rs.service");
+const SERVICE_FILE_PATH: &str = "/lib/systemd/system/smartdns-edge.service";
+const SERVICE_FILE: &str = include_str!("files/lib/systemd/system/smartdns-edge.service");
 const SERVICE_CTL: &str = "systemctl";
 const SERVICE_RUN_DIR: &str = "/run/systemd/system";
 

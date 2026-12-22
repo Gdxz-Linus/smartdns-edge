@@ -16,7 +16,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 ### BEGIN INIT INFO
-# Provides:        smartdns
+# Provides:        smartdns-edge
 # Required-Start:  $network 
 # Required-Stop:   $network 
 # Default-Start:   2 3 4 5
@@ -31,6 +31,7 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 # 现在文件存在才加载，并给默认参数：读默认配置路径 + 写 pidfile（等待循环依赖它）。
 [ -r /etc/default/smartdns ] && . /etc/default/smartdns
 SMART_DNS_OPTS="${SMART_DNS_OPTS:--c /etc/smartdns/smartdns.conf -p /var/run/smartdns.pid}"
+NAME=smartdns-edge
 SMARTDNS=/usr/sbin/smartdns
 PIDFILE=/var/run/smartdns.pid
 
@@ -113,8 +114,31 @@ start)
 		echo "smartdns server is running."
 		status=$?
 		;;
+	enable)
+		if command -v chkconfig >/dev/null 2>&1; then
+			chkconfig --add "$NAME" && chkconfig "$NAME" on || exit 1
+		elif command -v update-rc.d >/dev/null 2>&1; then
+			update-rc.d "$NAME" defaults >/dev/null 2>&1 || exit 1
+		else
+			echo "no chkconfig / update-rc.d found; please enable autostart for smartdns manually"
+			exit 0
+		fi
+		exit 0
+		;;
+	disable)
+		if command -v chkconfig >/dev/null 2>&1; then
+			chkconfig "$NAME" off || exit 1
+			chkconfig --del "$NAME" >/dev/null 2>&1 || exit 1
+		elif command -v update-rc.d >/dev/null 2>&1; then
+			update-rc.d -f "$NAME" remove >/dev/null 2>&1 || exit 1
+		else
+			echo "no chkconfig / update-rc.d found; please disable autostart for smartdns manually"
+			exit 0
+		fi
+		exit 0
+		;;
 	*)
-		echo "Usage: $0 {start|stop|restart|status}"
+		echo "Usage: $0 {start|stop|restart|status|enable|disable}"
 		exit 2
 		;;
 esac

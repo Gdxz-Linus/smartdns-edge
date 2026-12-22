@@ -17,6 +17,7 @@ pub struct ServiceDefinition {
     name: String,
     installer: Installer,
     commands: ServiceCommands,
+    pre_install_uninstall: bool,
 }
 
 impl ServiceDefinition {
@@ -25,6 +26,7 @@ impl ServiceDefinition {
             name,
             installer,
             commands,
+            pre_install_uninstall: true,
         }
     }
 
@@ -34,6 +36,21 @@ impl ServiceDefinition {
     /// 加访问器而不是把字段改成 `pub`：保持封装，同时给测试留一个明确的入口。
     pub fn commands(&self) -> &ServiceCommands {
         &self.commands
+    }
+
+    /// 编号 95：`service install` 安装前是否先执行一次 `uninstall(false, true)`。
+    ///
+    /// 默认 `true`（保留各平台既有的"先卸旧服务再装"行为）；Homebrew 构建下
+    /// `uninstall` 是 `brew uninstall smartdns`，会先把自己的包卸掉，因此
+    /// `brew.rs` 通过 [`Self::without_pre_install_uninstall`] 显式关掉。
+    pub fn without_pre_install_uninstall(mut self) -> Self {
+        self.pre_install_uninstall = false;
+        self
+    }
+
+    /// 只读访问器：供测试确认默认值与 Homebrew 构建的覆盖结果。
+    pub fn pre_install_uninstall(&self) -> bool {
+        self.pre_install_uninstall
     }
 }
 
@@ -84,7 +101,9 @@ impl ServiceManager {
             _ => {}
         }
 
-        let _ = self.uninstall(false, true);
+        if self.definition.pre_install_uninstall {
+            let _ = self.uninstall(false, true);
+        }
 
         // install files.
         self.definition.installer.install()?;
@@ -464,7 +483,7 @@ mod status_tests {
                 SD,
                 Some(4),
                 false,
-                "Unit smartdns-rs.service could not be found."
+                "Unit smartdns-edge.service could not be found."
             ),
             ServiceStatusKind::NotInstalled
         );
@@ -482,7 +501,7 @@ mod status_tests {
     fn systemd_text_wins_when_exit_code_differs() {
         // 退出码退回 3（已停止）但文本明说单元不存在 → 仍判未安装
         assert_eq!(
-            classify_status(SD, Some(3), false, "Unit smartdns-rs.service not-found"),
+            classify_status(SD, Some(3), false, "Unit smartdns-edge.service not-found"),
             ServiceStatusKind::NotInstalled
         );
     }
@@ -494,12 +513,12 @@ mod status_tests {
                 SD,
                 Some(1),
                 false,
-                "smartdns-rs is dead but pid file exists"
+                "smartdns-edge is dead but pid file exists"
             ),
             ServiceStatusKind::Dead
         );
         assert_eq!(
-            classify_status(SD, Some(2), false, "smartdns-rs dead but subsys locked"),
+            classify_status(SD, Some(2), false, "smartdns-edge dead but subsys locked"),
             ServiceStatusKind::Dead
         );
     }
@@ -511,7 +530,7 @@ mod status_tests {
                 SD,
                 Some(1),
                 false,
-                "fail: smartdns-rs: unable to change to service directory: file does not exist"
+                "fail: smartdns-edge: unable to change to service directory: file does not exist"
             ),
             ServiceStatusKind::NotInstalled
         );
@@ -525,19 +544,45 @@ mod status_tests {
                 LAUNCHD,
                 Some(113),
                 false,
-                "Could not find service \"smartdns-rs\" in domain for system"
+                "Could not find service \"smartdns-edge\" in domain for system"
             ),
             ServiceStatusKind::NotInstalled
         );
         // 已加载：不以退出码下判
         assert_eq!(
-            classify_status(LAUNCHD, Some(0), true, "-\t0\tsmartdns-rs"),
+            classify_status(LAUNCHD, Some(0), true, "-\t0\tsmartdns-edge"),
             ServiceStatusKind::Running
         );
         // 装了但没加载：既没成功也没"不存在"字样 → 保守判 Dead（可用性优先）
         assert_eq!(
-            classify_status(LAUNCHD, Some(1), false, "smartdns-rs: not loaded"),
+            classify_status(LAUNCHD, Some(1), false, "smartdns-edge: not loaded"),
             ServiceStatusKind::Dead
+        );
+    }
+
+    #[test]
+    fn launchd_installed_but_not_loaded_is_dead() {
+        let message = "installed but not loaded";
+        assert!(
+            !text_says_not_installed(message),
+            "「{message}」不能命中 NOT_INSTALLED_HINTS，否则装了但未加载会被误判成未安装"
+        );
+        assert_eq!(
+            classify_status(LAUNCHD, Some(1), false, message),
+            ServiceStatusKind::Dead
+        );
+        assert_eq!(
+            classify_status(
+                LAUNCHD,
+                Some(113),
+                false,
+                "Could not find service \"smartdns-edge\" in domain for system"
+            ),
+            ServiceStatusKind::NotInstalled
+        );
+        assert_eq!(
+            classify_status(LAUNCHD, Some(0), true, "-\t0\tsmartdns-edge"),
+            ServiceStatusKind::Running
         );
     }
 
@@ -570,6 +615,38 @@ mod status_tests {
 mod tests {
     use super::*;
     use cfg_if::cfg_if;
+
+    #[test]
+    fn service_definition_pre_install_uninstall_toggle() {
+        fn command() -> ServiceCommand {
+            ServiceCommand {
+                program: "true".into(),
+                args: Vec::new(),
+            }
+        }
+
+        let definition = ServiceDefinition::new(
+            "smartdns".to_string(),
+            Installer::builder().build(),
+            ServiceCommands {
+                install: None,
+                uninstall: None,
+                status: None,
+                start: command(),
+                stop: command(),
+                restart: None,
+            },
+        );
+        assert!(
+            definition.pre_install_uninstall(),
+            "默认值必须为 true，否则 Linux/Windows/默认 macOS 的行为会改变"
+        );
+        assert!(
+            !definition
+                .without_pre_install_uninstall()
+                .pre_install_uninstall()
+        );
+    }
 
     #[test]
     fn test_service_command() {

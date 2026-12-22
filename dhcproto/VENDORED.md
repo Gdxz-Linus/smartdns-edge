@@ -137,6 +137,106 @@ option 81 len=2 / 坏 magic），`cargo test`＝48 过 / 0 败（+17 文档测�
   后者如实返回错误。
 - 新增 2 个单测：option 151 超长消息长度字段一致性、`read_domains` 损坏输入报错。
 
+### 3.6 选项编解码收紧（2026-12-22，编号 125-128）
+
+背景：DHCP 选项列表解码原以 `while let Ok(...)` 吞掉所有错误，v6 定长选项未按报文声明的
+`len` 消费载荷，且 `UserClass` / `VendorClass` 编码把 option-len 写成了条目数（实际应为各条目
+`[2 字节长度 + 数据]` 的总字节数），导致畸形包被静默截断、后续选项错位或编码后无法往返解码。
+
+方向：**不新增 DHCPv6 功能，只修内嵌库正确性**。主程序当前只 `use dhcproto::v4`
+（`src/infra/dhcp.rs`），因此 **125/126/128 位于 v6 路径、主程序当前未调用**；**127 位于 v4 路径、
+`server dhcp://` 可达**。
+
+改动文件及内容：
+
+- `src/v6/options.rs`
+  - 编号 125：`Preference`、`ElapsedTime`、`ServerUnicast`、`RapidCommit`、`ReconfMsg`、
+    `ReconfAccept` 六个定长分支统一先 `decoder.read_slice(len)?` 切出本选项载荷，再在子解码器读值；
+    无值选项也消费并丢弃 `len` 字节。`len` 多出的字节忽略，过短由子解码器返回 `Err`，但无论是否
+    规范都恰好消费 `len` 字节，后续选项不再错位。
+  - 编号 126：`DhcpOptions::decode` 改为缓冲区非空时必须完整解出一个选项，否则返回错误；不再把
+    截断/长度越界吞成正常结束。v6 无 End 标记，缓冲区读空才是正常结束。
+  - 编号 128：`UserClass` / `VendorClass` 编码的 option-len 改为数据字节总数（每项 `2 + data.len()`，
+    `VendorClass` 另加 enterprise-number 的 4 字节），与解码端 `decode_data`（每项 `2 字节长度 + 数据`）对齐。
+- `src/v4/options.rs`
+  - 编号 127：`DhcpOptions::decode` 同样改为缓冲区非空时必须完整解出选项，框架层的截断或长度越界
+    返回 `Err`（主程序 `verify_reply` → `v4::Message::from_bytes` 会丢弃该坏包）；保留 `End` 结束语义
+    （`End` 后的填充不再解析）以及 `as_option()` 对单项内容解码失败降级为 `Unknown` 并继续解析
+    后续选项的既有机制。
+
+新增单测（均通过 `cargo test --offline --lib`）：
+
+- 125：`v6::options::tests::fixed_length_options_consume_declared_len`，覆盖六个定长分支在 `len`
+  大于预期宽度时仍能读到后续 `ClientId`，并含 `Preference len=1` 对照。
+- 126：`v6::options::tests::truncated_tail_option_is_rejected`、
+  `option_len_exceeding_remaining_is_rejected`、`invalid_last_option_is_not_treated_as_clean_eof`、
+  `valid_v6_options_still_decode`。
+- 127：`v4::options::tests::test_frame_level_option_errors_are_rejected`、
+  `test_normal_options_and_end_padding_still_decode`；既有
+  `test_bad_option_fallback_to_unknown_keeps_following_options` 保持通过。
+- 128：`v6::options::tests::user_class_and_vendor_class_encode_data_byte_length`，
+  `UserClass(["abc","de"])` option-len 为 9、`VendorClass(num=7)` 为 13，且均可往返解码。
+
+验证情况（2026-12-22，Windows 宿主）：
+
+- `cd dhcproto && cargo test --offline --lib`：修改前基线 54 passed；修改后 **62 passed / 0 failed**
+  （新增 8 个测试）。
+- `cd dhcproto && cargo fmt -- --check`：通过；`cargo clippy --offline --lib --tests`：退出 0
+  （仅有上游既有 lint 提示，本次改动行无新增告警）。
+- 根包：`cargo check --offline` 退出 0；`cargo clippy --offline` 退出 0（无源码 lint 告警）；
+  `cargo fmt -p smartdns -- --check` 通过；`cargo test --offline infra::dhcp` 为
+  6 passed / 0 failed / 1 ignored（真实局域网 DHCP 用例按既有设计忽略）。
+
+### 3.7 v4 定长选项按 len 消费与选项 37 变体修正（2026-12-22，编号 129/130）
+
+背景：`v4/options.rs` 的 `decode_inner` 中，一批定长选项直接在主解码器上调用
+`read_u8/read_u16/read_u32/read_i32/read_bool`，不按报文声明的 `len` 消费载荷；
+其中 6 处还带 `debug_assert!(len == N)`，debug 构建收到畸形选项会 panic，release 构建则静默错位。
+另外，`OptionCode::DefaultTcpTtl`（选项 37）误用了 `DefaultIpTtl` 变体，解出后重编码会变成
+选项 23。两条均在 **v4 路径**，主程序 `server dhcp://`（`src/infra/dhcp.rs` 使用 `dhcproto::v4`）可达。
+
+改动文件及内容：
+
+- `src/v4/options.rs`
+  - 编号 129：`OptionCode::DefaultTcpTtl` 分支由 `DefaultIpTtl(decoder.read_u8()?)` 改为
+    `DefaultTcpTtl(dec.read_u8()?)`；选项 37 解码后保持自身变体，重编码仍写选项 37，选项 23
+    (`DefaultIpTtl`) 不受影响。
+  - 编号 130：`decode_inner` 中 36 个定长分支（TimeOffset、BootFileSize、IpForwarding、NonLocalSrcRouting、
+    MaxDatagramSize、DefaultIpTtl、PathMtuAgingTimeout、InterfaceMtu、AllSubnetsLocal、PerformMaskDiscovery、
+    MaskSupplier、PerformRouterDiscovery、TrailerEncapsulated、ArpCacheTimeout、EthernetEncapsulation、
+    DefaultTcpTtl、TcpKeepaliveInterval、TcpKeepaliveGarbage、NetBiosNodeType、AddressLeaseTime、OptionOverload、
+    MessageType、MaxMessageSize、Renewal、Rebinding、ClientLastTransactionTime、ClientSystemArchitecture、
+    ClientNetworkInterface、Ipv6OnlyPreferred、DisableSLAAC、BulkLeaseQueryBaseTime、
+    BulkLeasQueryStartTimeOfState、BulkLeaseQueryQueryStartTime、BulkLeaseQueryQueryEndTime、
+    BulkLeaseQueryDhcpState、BulkLeaseQueryDataSource）统一改为先 `decoder.read_slice(len)?` 切出本选项载荷，
+    再在子 `Decoder` 中读取定长值；`RapidCommit` 无值，同样 `read_slice(len)?` 消费并丢弃 `len` 字节。
+    删除 6 处 `debug_assert!(len == N)`（`RapidCommit`、`ClientNetworkInterface` 及四个 BLQ 时间选项）。
+    不新增「子解码器必须整段消费」校验：`len` 大于所需宽度时多余字节忽略，`len` 小于所需宽度时子解码器
+    返回 `Err`（外部 v4 仍按既有 `Opt::as_option()` 机制降级为 `Unknown` 并继续），避免拒收不规范但可恢复的
+    设备报文。已按 `len` 消费的 `read_slice` / `read_ipv4` / `read_ipv4s` / `read_string` / `read_domains` /
+    `read_pair_ipv4s` 分支以及 `Pad`/`End` 语义均未改动。
+
+新增单测（`src/v4/options.rs` 的 `mod tests`）：
+
+- 129：`default_tcp_ttl_option_keeps_its_own_code`（`[37,1,64]` → `DefaultTcpTtl(64)` 且重编码为
+  `[37,1,64]`；`[23,1,64]` → `DefaultIpTtl(64)`）。
+- 130：`rapid_commit_with_nonzero_len_does_not_panic_and_does_not_shift`、
+  `client_network_interface_wrong_len_is_not_fatal`、`fixed_length_options_consume_declared_len`
+  （覆盖 `RapidCommit` len=1/2，`ClientNetworkInterface` len=4/2，`Renewal`/`MessageType`/`BootFileSize`
+  与四个 BLQ 时间选项 len 多于所需宽度时后续 `ServerIdentifier` 不错位，以及 BLQ 时间选项 len=3 不 panic
+  并按既有机制降级为 `Unknown`）。
+
+验证情况（2026-12-22，Windows 宿主）：
+
+- `cd dhcproto && cargo test --offline --lib`：修改前基线 **62 passed / 0 failed**；修改后
+  **66 passed / 0 failed**（新增 4 个测试）。
+- `cd dhcproto && cargo test --offline --release --lib`：**66 passed / 0 failed**。
+- `cd dhcproto && cargo fmt -- --check`：通过；`cargo clippy --offline --lib --tests`：退出 0
+  （仅有上游既有 lint 提示，本次改动行无新增告警）。
+- 根包：`cargo check --offline` 退出 0；`cargo clippy --offline` 退出 0（无源码 lint 告警）；
+  `cargo fmt -p smartdns -- --check` 通过；`cargo test --offline infra::dhcp` 为
+  6 passed / 0 failed / 1 ignored（真实局域网 DHCP 用例按既有设计忽略）。
+
 ## 四、验证方式
 
 统一到内嵌版本后，这几条必须成立（改完顺手跑一次）：

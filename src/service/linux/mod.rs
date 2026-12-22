@@ -21,7 +21,7 @@ mod systemd;
 ///
 /// 真机复现（本次）：把 `/etc/os-release` 伪装成 `ID=openwrt` 后执行 `service install` ——
 /// 期望被拒绝，实际却装出了 `/usr/sbin/smartdns`、`/etc/smartdns/smartdns.conf` 与
-/// `/usr/lib/systemd/system/smartdns-rs.service`，且退出码为 0。
+/// `/usr/lib/systemd/system/smartdns-edge.service`，且退出码为 0。
 /// 原因就是那台机器上 `is_systemd()` 为真、绕过了只挂在 initd 上的检查。
 ///
 /// 所以把这道检查**提到分支选择之前**，让它对所有服务管理器一视同仁。
@@ -101,7 +101,7 @@ mod problem_45_systemd_gap_tests {
     ///
     /// 真机复现（伪装 `/etc/os-release` 为 `ID=openwrt`）：
     /// 修复前 —— 装出了 `/usr/sbin/smartdns`、`/etc/smartdns/smartdns.conf`、
-    /// `/usr/lib/systemd/system/smartdns-rs.service`，**退出码 0**（静默误装，正是问题 45 要消灭的）；
+    /// `/usr/lib/systemd/system/smartdns-edge.service`，**退出码 0**（静默误装，正是问题 45 要消灭的）；
     /// 修复后 —— 明确报错、退出码 1、不安装任何文件。
     ///
     /// 本测试**从源码结构上**钉住这个修复：断言 `create_service_definition()` 里

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 
 pub mod icmpv4;
 pub mod icmpv6;
@@ -24,6 +25,35 @@ impl IcmpPacket {
         match self {
             IcmpPacket::V4(packet) => packet.get_sequence(),
             IcmpPacket::V6(packet) => packet.get_sequence(),
+        }
+    }
+
+    /// 回包是否为 Echo Reply（ICMPv4 type 0 / ICMPv6 type 129）。
+    ///
+    /// 0.9.1 修复 ICMP 差错包的 id/seq 偏移后，目标不可达/超时等差错包也会
+    /// 路由到等待中的请求；只有 Echo Reply 才代表测速成功。
+    pub fn is_echo_reply(&self) -> bool {
+        match self {
+            IcmpPacket::V4(packet) => {
+                packet.get_icmp_type() == pnet_packet::icmp::IcmpTypes::EchoReply
+            }
+            IcmpPacket::V6(packet) => {
+                packet.get_icmpv6_type() == pnet_packet::icmpv6::Icmpv6Types::EchoReply
+            }
+        }
+    }
+
+    /// The address the request this packet answers was originally sent to.
+    ///
+    /// For an echo reply that is simply the sender of the packet. For an ICMP
+    /// error (time exceeded, destination unreachable, ...) the packet comes
+    /// from an intermediate router, and the original target is read out of the
+    /// IP header quoted inside the error — which is the address the caller
+    /// asked us to ping, and therefore the one a reply must be routed to.
+    pub fn real_destination(&self) -> IpAddr {
+        match self {
+            IcmpPacket::V4(packet) => IpAddr::V4(packet.get_real_dest()),
+            IcmpPacket::V6(packet) => IpAddr::V6(packet.get_real_dest()),
         }
     }
 }

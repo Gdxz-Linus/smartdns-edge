@@ -676,7 +676,7 @@ pub mod signal {
     //
     // 为什么不用"真的装一个 Windows 服务再停它"来验证：
     // 那会操作到用户的生产服务（本项目已有过事故，见报告 §27.0），
-    // 而且服务安装是编译期常量 `smartdns-rs`、无法隔离。
+    // 而且服务安装是编译期常量 `smartdns-edge`、无法隔离。
     #[cfg(test)]
     mod tests {
         use super::*;

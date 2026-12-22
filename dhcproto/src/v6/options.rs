@@ -580,8 +580,11 @@ impl UnknownOption {
 impl Decodable for DhcpOptions {
     fn decode(decoder: &mut Decoder<'_>) -> DecodeResult<Self> {
         let mut opts = Vec::new();
-        while let Ok(opt) = DhcpOption::decode(decoder) {
-            opts.push(opt);
+        loop {
+            if decoder.buffer().is_empty() {
+                break;
+            }
+            opts.push(DhcpOption::decode(decoder)?);
         }
         // sorts by OptionCode
         opts.sort_unstable();
@@ -618,8 +621,14 @@ impl Decodable for DhcpOption {
                 let mut dec = Decoder::new(decoder.read_slice(len)?);
                 DhcpOption::ORO(ORO::decode(&mut dec)?)
             }
-            OptionCode::Preference => DhcpOption::Preference(decoder.read_u8()?),
-            OptionCode::ElapsedTime => DhcpOption::ElapsedTime(decoder.read_u16()?),
+            OptionCode::Preference => {
+                let mut dec = Decoder::new(decoder.read_slice(len)?);
+                DhcpOption::Preference(dec.read_u8()?)
+            }
+            OptionCode::ElapsedTime => {
+                let mut dec = Decoder::new(decoder.read_slice(len)?);
+                DhcpOption::ElapsedTime(dec.read_u16()?)
+            }
             OptionCode::RelayMsg => {
                 let mut relay_dec = Decoder::new(decoder.read_slice(len)?);
                 DhcpOption::RelayMsg(RelayMessage::decode(&mut relay_dec)?)
@@ -628,7 +637,10 @@ impl Decodable for DhcpOption {
                 let mut dec = Decoder::new(decoder.read_slice(len)?);
                 DhcpOption::Authentication(Authentication::decode(&mut dec)?)
             }
-            OptionCode::ServerUnicast => DhcpOption::ServerUnicast(decoder.read::<16>()?.into()),
+            OptionCode::ServerUnicast => {
+                let mut dec = Decoder::new(decoder.read_slice(len)?);
+                DhcpOption::ServerUnicast(dec.read::<16>()?.into())
+            }
             OptionCode::StatusCode => {
                 // 🔐 编号 70：`len` 来自报文，小于 2 时 `len - 2` 整数下溢
                 //（debug 构建 panic，release 构建变成巨大长度）。先判长度。
@@ -640,7 +652,11 @@ impl Decodable for DhcpOption {
                     msg: decoder.read_string(len - 2)?,
                 })
             }
-            OptionCode::RapidCommit => DhcpOption::RapidCommit,
+            OptionCode::RapidCommit => {
+                // 无值选项：仍必须消费 len 字节，否则后续选项错位。
+                let _ = decoder.read_slice(len)?;
+                DhcpOption::RapidCommit
+            }
             OptionCode::UserClass => {
                 let buf = decoder.read_slice(len)?;
                 DhcpOption::UserClass(UserClass {
@@ -672,8 +688,14 @@ impl Decodable for DhcpOption {
                 })
             }
             OptionCode::InterfaceId => DhcpOption::InterfaceId(decoder.read_slice(len)?.to_vec()),
-            OptionCode::ReconfMsg => DhcpOption::ReconfMsg(decoder.read_u8()?.into()),
-            OptionCode::ReconfAccept => DhcpOption::ReconfAccept,
+            OptionCode::ReconfMsg => {
+                let mut dec = Decoder::new(decoder.read_slice(len)?);
+                DhcpOption::ReconfMsg(dec.read_u8()?.into())
+            }
+            OptionCode::ReconfAccept => {
+                let _ = decoder.read_slice(len)?;
+                DhcpOption::ReconfAccept
+            }
             OptionCode::DomainNameServers => {
                 DhcpOption::DomainNameServers(decoder.read_ipv6s(len)?)
             }
@@ -818,14 +840,16 @@ impl Encodable for DhcpOption {
                 e.write_u16(0)?;
             }
             DhcpOption::UserClass(UserClass { data }) => {
-                e.write_u16(data.len() as u16)?;
+                let total: usize = data.iter().map(|s| 2 + s.len()).sum();
+                e.write_u16(total as u16)?;
                 for s in data {
                     e.write_u16(s.len() as u16)?;
                     e.write_slice(s)?;
                 }
             }
             DhcpOption::VendorClass(VendorClass { num, data }) => {
-                e.write_u16(4 + data.len() as u16)?;
+                let total: usize = data.iter().map(|s| 2 + s.len()).sum();
+                e.write_u16(4 + total as u16)?;
                 e.write_u32(*num)?;
                 for s in data {
                     e.write_u16(s.len() as u16)?;
@@ -1128,5 +1152,150 @@ mod tests {
         let raw = [0x00, 0x10, 0x00, 0x03, 0x00, 0x00, 0x00];
         let mut dec = Decoder::new(&raw);
         assert!(DhcpOption::decode(&mut dec).is_err());
+    }
+
+    #[test]
+    fn fixed_length_options_consume_declared_len() {
+        let client_id = [0x00, 0x01, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd];
+        let decode_with_client_id = |option: &[u8]| {
+            let mut raw = option.to_vec();
+            raw.extend_from_slice(&client_id);
+            DhcpOptions::decode(&mut Decoder::new(&raw)).unwrap()
+        };
+        let client_id_option = DhcpOption::ClientId(vec![0xaa, 0xbb, 0xcc, 0xdd]);
+        let assert_keeps_client_id = |opts: &DhcpOptions| {
+            assert_eq!(opts.get(OptionCode::ClientId), Some(&client_id_option));
+        };
+
+        // Preference len=1 对照：原本就能正确解出后续 ClientId。
+        let opts = decode_with_client_id(&[0x00, 0x07, 0x00, 0x01, 0x05]);
+        assert_eq!(
+            opts.get(OptionCode::Preference),
+            Some(&DhcpOption::Preference(5))
+        );
+        assert_keeps_client_id(&opts);
+
+        // Preference len=2（多 1 字节）：必须消费完整的 2 字节，后续 ClientId 不能错位。
+        let opts = decode_with_client_id(&[0x00, 0x07, 0x00, 0x02, 0x05, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::Preference),
+            Some(&DhcpOption::Preference(5))
+        );
+        assert_keeps_client_id(&opts);
+
+        // ElapsedTime len=3（多 1 字节）。
+        let opts = decode_with_client_id(&[0x00, 0x08, 0x00, 0x03, 0x12, 0x34, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::ElapsedTime),
+            Some(&DhcpOption::ElapsedTime(0x1234))
+        );
+        assert_keeps_client_id(&opts);
+
+        // ServerUnicast len=17（多 1 字节）。
+        let mut server_unicast = vec![0x00, 0x0c, 0x00, 0x11];
+        server_unicast.extend_from_slice(&[0u8; 16]);
+        server_unicast.push(0xff);
+        let opts = decode_with_client_id(&server_unicast);
+        assert_eq!(
+            opts.get(OptionCode::ServerUnicast),
+            Some(&DhcpOption::ServerUnicast(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_keeps_client_id(&opts);
+
+        // RapidCommit len=2（无值选项也要消费 len 字节）。
+        let opts = decode_with_client_id(&[0x00, 0x0e, 0x00, 0x02, 0xaa, 0xbb]);
+        assert_eq!(
+            opts.get(OptionCode::RapidCommit),
+            Some(&DhcpOption::RapidCommit)
+        );
+        assert_keeps_client_id(&opts);
+
+        // ReconfMsg len=2（多 1 字节）。
+        let opts = decode_with_client_id(&[0x00, 0x13, 0x00, 0x02, 0x0a, 0xff]);
+        assert_eq!(
+            opts.get(OptionCode::ReconfMsg),
+            Some(&DhcpOption::ReconfMsg(MessageType::Reconfigure))
+        );
+        assert_keeps_client_id(&opts);
+
+        // ReconfAccept len=2（无值选项也要消费 len 字节）。
+        let opts = decode_with_client_id(&[0x00, 0x14, 0x00, 0x02, 0xaa, 0xbb]);
+        assert_eq!(
+            opts.get(OptionCode::ReconfAccept),
+            Some(&DhcpOption::ReconfAccept)
+        );
+        assert_keeps_client_id(&opts);
+
+        // len 小于所需宽度（Preference 需要 1 字节）时子解码器读不到，必须返回 Err。
+        let raw = [0x00, 0x07, 0x00, 0x00];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&raw)).is_err());
+    }
+
+    #[test]
+    fn truncated_tail_option_is_rejected() {
+        // 合法 ClientId 后只剩 2 字节 option-code，缺少 option-len。
+        let raw = [0x00, 0x01, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x01];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&raw)).is_err());
+    }
+
+    #[test]
+    fn option_len_exceeding_remaining_is_rejected() {
+        // ClientId 声明 len=4，实际只剩 2 字节载荷。
+        let raw = [0x00, 0x01, 0x00, 0x04, 0xaa, 0xbb];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&raw)).is_err());
+    }
+
+    #[test]
+    fn invalid_last_option_is_not_treated_as_clean_eof() {
+        // IANA 声明 len=4 只够 IAID，读 T1 时子解码失败且主缓冲已空；
+        // 必须返回 Err，不能被误判为“正好读完”。
+        let raw = [0x00, 0x03, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44];
+        assert!(DhcpOptions::decode(&mut Decoder::new(&raw)).is_err());
+    }
+
+    #[test]
+    fn valid_v6_options_still_decode() {
+        // 现有 solicit/request 向量由 v6::tests 覆盖；这里再覆盖一个恰好读完的合法列表。
+        let raw = [
+            0x00, 0x01, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x07, 0x00, 0x01, 0x05,
+        ];
+        let opts = DhcpOptions::decode(&mut Decoder::new(&raw)).unwrap();
+        assert_eq!(
+            opts.get(OptionCode::ClientId),
+            Some(&DhcpOption::ClientId(vec![0xaa, 0xbb, 0xcc, 0xdd]))
+        );
+        assert_eq!(
+            opts.get(OptionCode::Preference),
+            Some(&DhcpOption::Preference(5))
+        );
+    }
+
+    #[test]
+    fn user_class_and_vendor_class_encode_data_byte_length() {
+        let data = vec![b"abc".to_vec(), b"de".to_vec()];
+
+        let user_class = DhcpOption::UserClass(UserClass { data: data.clone() });
+        let mut encoded = Vec::new();
+        user_class.encode(&mut Encoder::new(&mut encoded)).unwrap();
+        // [option-code(2), option-len(2)]，两个条目的总字节数 = 2+3 + 2+2 = 9。
+        assert_eq!(&encoded[..4], &[0x00, 0x0f, 0x00, 0x09]);
+        assert_eq!(encoded.len(), 4 + 9);
+        assert_eq!(
+            DhcpOption::decode(&mut Decoder::new(&encoded)).unwrap(),
+            user_class
+        );
+
+        let vendor_class = DhcpOption::VendorClass(VendorClass { num: 7, data });
+        let mut encoded = Vec::new();
+        vendor_class
+            .encode(&mut Encoder::new(&mut encoded))
+            .unwrap();
+        // option-len = enterprise-number(4) + 9 = 13。
+        assert_eq!(&encoded[..4], &[0x00, 0x10, 0x00, 0x0d]);
+        assert_eq!(encoded.len(), 4 + 13);
+        assert_eq!(
+            DhcpOption::decode(&mut Decoder::new(&encoded)).unwrap(),
+            vendor_class
+        );
     }
 }

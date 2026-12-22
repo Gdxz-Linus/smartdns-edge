@@ -7,7 +7,7 @@ use self::{installer::InstallerBuilder, service_manager::ServiceManager};
 use cfg_if::cfg_if;
 use std::{env, path::Path};
 
-pub const SERVICE_NAME: &str = "smartdns-rs";
+pub const SERVICE_NAME: &str = "smartdns-edge";
 
 /// 生成 launchd 的 plist 内容（macOS）。
 ///
@@ -134,7 +134,7 @@ mod plist_tests {
             "{plist}"
         );
         // 其余关键项与被替换掉的静态文件保持一致
-        assert!(plist.contains("<string>smartdns-rs</string>"), "{plist}");
+        assert!(plist.contains("<string>smartdns-edge</string>"), "{plist}");
         assert!(plist.contains("<key>RunAtLoad</key>"), "{plist}");
         assert!(plist.contains("<key>KeepAlive</key>"), "{plist}");
         assert!(plist.contains("<string>StandardIO</string>"), "{plist}");
@@ -142,5 +142,19 @@ mod plist_tests {
         assert!(plist.contains("<string>-c</string>"), "{plist}");
         assert_eq!(plist.matches("<dict>").count(), 1, "只应有一个顶层 dict");
         assert_eq!(plist.matches("</plist>").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod brew_tests {
+    #[test]
+    fn brew_definition_disables_pre_install_uninstall() {
+        // 编号 95：brew.rs 只在 macOS + feature homebrew 下编译，这里用源码文本
+        // 断言保证它没有丢掉"安装前不自卸"的设置。
+        let source = include_str!("macos/brew.rs");
+        assert!(
+            source.contains(".without_pre_install_uninstall()"),
+            "brew 服务定义必须调用 without_pre_install_uninstall()，否则 service install 会先 brew uninstall 掉自己"
+        );
     }
 }

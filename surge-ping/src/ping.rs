@@ -8,7 +8,7 @@ use tokio::time::timeout;
 use crate::{
     client::{AsyncSocket, ReplyMap},
     error::{Result, SurgeError},
-    icmp::{icmpv4, icmpv6, IcmpPacket, PingIdentifier, PingSequence},
+    icmp::{IcmpPacket, PingIdentifier, PingSequence, icmpv4, icmpv6},
     is_linux_icmp_socket,
 };
 
@@ -16,20 +16,10 @@ use crate::{
 pub struct Pinger {
     pub host: IpAddr,
     pub ident: Option<PingIdentifier>,
+    scope_id: u32,
     timeout: Duration,
     socket: AsyncSocket,
     reply_map: ReplyMap,
-    last_sequence: Option<PingSequence>,
-}
-
-impl Drop for Pinger {
-    fn drop(&mut self) {
-        if let Some(sequence) = self.last_sequence.take() {
-            // Ensure no reply waiter is left hanging if this pinger is dropped while
-            // waiting for a reply.
-            self.reply_map.remove(self.host, self.ident, sequence);
-        }
-    }
 }
 
 impl Pinger {
@@ -48,11 +38,17 @@ impl Pinger {
         Pinger {
             host,
             ident,
+            scope_id: 0,
             timeout: Duration::from_secs(2),
             socket,
             reply_map: response_map,
-            last_sequence: None,
         }
+    }
+
+    /// The scope id of the IPv6 socket address.
+    pub fn scope_id(&mut self, scope_id: u32) -> &mut Pinger {
+        self.scope_id = scope_id;
+        self
     }
 
     /// The timeout of each Ping, in seconds. (default: 2s)
@@ -67,33 +63,31 @@ impl Pinger {
         seq: PingSequence,
         payload: &[u8],
     ) -> Result<(IcmpPacket, Duration)> {
-        // Register to wait for a reply.
-        let reply_waiter = self.reply_map.new_waiter(self.host, self.ident, seq)?;
+        // Register to wait for a reply. The guard keeps the registration alive
+        // for exactly this scope: every early return below, and every point at
+        // which this future may be cancelled, unregisters it automatically.
+        let mut reply_waiter = self.reply_map.new_waiter(self.host, self.ident, seq)?;
 
         // Send actual packet
-        if let Err(e) = self.send_ping(seq, payload).await {
-            self.reply_map.remove(self.host, self.ident, seq);
-            return Err(e);
-        }
+        self.send_ping(seq, payload).await?;
 
         let send_time = Instant::now();
-        self.last_sequence = Some(seq);
 
         // Wait for reply or timeout.
-        match timeout(self.timeout, reply_waiter).await {
+        match timeout(self.timeout, reply_waiter.wait()).await {
             Ok(Ok(reply)) => {
-                self.last_sequence.take(); // 🌟 优化：拿到结果后清空序号，避免 Drop 时产生多余的锁请求
+                // The receiving task already took the registration out of the
+                // map; releasing ownership here keeps the guard from removing
+                // an entry that now belongs to somebody else.
+                reply_waiter.disarm();
                 Ok((
                     reply.packet,
                     reply.timestamp.saturating_duration_since(send_time),
                 ))
             }
-            Ok(Err(_err)) => Err(SurgeError::NetworkError),
-            Err(_) => {
-                let seq = self.last_sequence.take().unwrap_or(seq); // 🌟 优化：超时也一并清空
-                self.reply_map.remove(self.host, self.ident, seq);
-                Err(SurgeError::Timeout { seq })
-            }
+            // `ClientDestroyed` if the client shut down under us, `NetworkError` otherwise.
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(SurgeError::Timeout { seq }),
         }
     }
 
@@ -114,9 +108,12 @@ impl Pinger {
             )?,
         };
 
-        self.socket
-            .send_to(&mut packet, &SocketAddr::new(self.host, 0))
-            .await?;
+        let mut target = SocketAddr::new(self.host, 0);
+        if let SocketAddr::V6(sa) = &mut target {
+            sa.set_scope_id(self.scope_id);
+        }
+
+        self.socket.send_to(&mut packet, &target).await?;
 
         Ok(())
     }
