@@ -27,7 +27,7 @@
 # 3. 随时查看运行状态 (带 🟢/🔴 指示灯)
 .\smartdns.exe service status
 ```
-*(如需彻底清理，执行 `.\smartdns.exe service uninstall` 即可)*
+*(卸载服务执行 `.\smartdns.exe service uninstall`；它会移除服务注册与系统文件，保留程序与配置。若要连程序与配置一起删除，加 `--purge`)*
 
 ---
 
@@ -60,7 +60,7 @@ sudo ./smartdns service start
 # 3. 随时查看运行状态 (带 🟢/🔴 指示灯)
 sudo ./smartdns service status
 ```
-*(如需彻底清理，执行 `sudo ./smartdns service uninstall` 即可)*
+*(卸载服务执行 `sudo ./smartdns service uninstall`；它会移除服务注册与系统文件，保留程序与配置。若要连程序与配置一起删除，加 `--purge`)*
 
 ---
 

@@ -27,7 +27,7 @@ Run your terminal (PowerShell) as Administrator and execute the following comman
 # 3. Inspect service status (with 🟢/🔴 indicators)
 .\smartdns.exe service status
 ```
-*(To uninstall, simply execute `.\smartdns.exe service uninstall`)*
+*(To remove the service, run `.\smartdns.exe service uninstall`; it removes the service registration and system files but keeps the binary and config. Add `--purge` to delete the binary and config as well)*
 
 ---
 
@@ -60,7 +60,7 @@ sudo ./smartdns service start
 # 3. Inspect service status (with 🟢/🔴 indicators)
 sudo ./smartdns service status
 ```
-*(To uninstall, simply execute `sudo ./smartdns service uninstall`)*
+*(To remove the service, run `sudo ./smartdns service uninstall`; it removes the service registration and system files but keeps the binary and config. Add `--purge` to delete the binary and config as well)*
 
 ---
 
