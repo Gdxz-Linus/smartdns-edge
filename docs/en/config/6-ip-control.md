@@ -50,7 +50,7 @@ Similar to domain sets, for massive domestic/overseas IP routing tables (like ch
 
 ```shell
 # Create an IP set and force it to fetch the remote IP list via the local 'clash' proxy
-ip-set -name cn-ip -type list -file https://example.com/china_ip_list.txt -proxy clash
+ip-set -name cn-ip -type list -url https://example.com/china_ip_list.txt -proxy clash
 
 # Apply the set to a rule (e.g., whitelist these IPs for direct connection)
 ip-rules ip-set:cn-ip -whitelist-ip

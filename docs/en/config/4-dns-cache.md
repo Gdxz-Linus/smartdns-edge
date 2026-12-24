@@ -4,7 +4,7 @@ SmartDNS Edge provides ultra-fast memory caching and persistence mechanisms. It 
 
 ## 4.1 Basic Cache & Persistence
 
-SmartDNS Edge automatically adjusts the cache size based on available system memory. To prevent cache loss after process restarts, it is recommended to enable cache persistence.
+The cache size is set by `cache-size` (default 512 entries, split into 64 shards with the effective capacity rounded up to a multiple of 64); it is not adjusted automatically based on system memory. To prevent cache loss after process restarts, it is recommended to enable cache persistence.
 
    1. Basic Cache and Persistence Configuration
 

@@ -34,7 +34,7 @@
 | cache-size | 域名结果缓存个数 | 512 | 大于等于 0 的数字（0 表示关闭缓存）。<br />缓存内部分为 64 个分片，**实际容量会向上取整到 64 的倍数**，启动日志会打印实际值 | cache-size 512 |
 | cache-persist | 是否持久化缓存 | no | [yes\|no]，默认不开启，需显式配置 yes | cache-persist yes |
 | cache-file | 缓存持久化文件路径 | 程序所在目录/smartdns.cache | 合法路径字符串 | cache-file /tmp/smartdns.cache |
-| cache-checkpoint-time | 缓存持久化时间 | 24小时 |秒， 0 或 大于120的数字, 0表示禁用周期持久化 | cache-checkpoint-time 0 |
+| cache-checkpoint-time | 缓存持久化时间 | 24小时 | 秒。0 表示禁用周期持久化，其它为正整数秒数（不做额外范围校验） | cache-checkpoint-time 0 |
 | tcp-idle-time | TCP 链接空闲超时时间 | 120 |秒， 大于等于 0 的数字 | tcp-idle-time 120 |
 | rr-ttl | 域名结果 TTL | 远程查询结果 | 大于 0 的数字。可写在 `group-begin` 规则组里（域名规则 > 组级 > 全局）。组里写了它，本组的 `rr-ttl-min`/`rr-ttl-max` 都跟它走 | rr-ttl 600 |
 | rr-ttl-min | 允许的最小 TTL 值 | 未配置时取 `rr-ttl` | 大于 0 的数字。**未配置时回落到 `rr-ttl`**。可写在 `group-begin` 规则组里（组级 > 全局） | rr-ttl-min 60 |
@@ -103,7 +103,7 @@
 | force-qtype-SOA | 强制指定记录类型返回 SOA（可写多个类型号；`-` 前缀表示清除） | 无 | `[qtype号 \| 起始号-结束号 \| ...]`，`-` 前缀清空 | force-qtype-SOA 65 28<br />force-qtype-SOA - |
 | force-no-CNAME | 不向客户端返回 CNAME，A/AAAA 展平为最终地址 | no | [yes\|no]。可写在 `group-begin` 规则组里，也可用 bind 的 `-force-no-cname` 针对单个监听开启（bind 级 > 组级 > 全局）。<br />仅当应答里**确实拿到了目标记录**时才展平；若应答里只有 CNAME、还没走到终点，则原样返回，避免把有效结果删成空答案 | force-no-CNAME yes |
 | prefetch-domain | 域名预先获取（后台提前刷新缓存） | no | [yes\|no]。可写在 `group-begin` 规则组里（组级 > 全局），只影响该组的查询要不要安排预取 | prefetch-domain yes |
-| serve-expired | 缓存过期后是否仍用旧数据回答 | yes | [yes\|no]，回包 TTL 为 0。可写在 `group-begin` 规则组里（组级 > 全局），只影响该组 | serve-expired yes |
+| serve-expired | 缓存过期后是否仍用旧数据回答 | yes | [yes\|no]，回包 TTL 取 `serve-expired-reply-ttl`（默认 5 秒）。可写在 `group-begin` 规则组里（组级 > 全局），只影响该组 | serve-expired yes |
 | serve-expired-ttl | 过期缓存服务最长超时时间 | 86400 | 秒，0 表示停用超时，大于 0 表示指定的超时的秒数 | serve-expired-ttl 604800 |
 | serve-expired-reply-ttl | 用旧数据回答时，告诉客户端的 TTL | 5 | 秒。可写在 `group-begin` 规则组里（组级 > 全局） | serve-expired-reply-ttl 5 |
 | serve-expired-prefetch-time | 缓存过期多久后，再次访问就触发后台更新 | 21600 | 秒 | serve-expired-prefetch-time 21600 |

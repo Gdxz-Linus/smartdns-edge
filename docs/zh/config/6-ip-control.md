@@ -50,7 +50,7 @@ ip-alias 172.64.0.0/13 104.16.0.1
 
 ```shell
 # 创建 IP 集合，强制通过本地 clash 代理去远端下载中国大陆 IP 段列表
-ip-set -name cn-ip -type list -file https://example.com/china_ip_list.txt -proxy clash
+ip-set -name cn-ip -type list -url https://example.com/china_ip_list.txt -proxy clash
 
 # 将集合应用到规则中（例如：这些 IP 走白名单直连）
 ip-rules ip-set:cn-ip -whitelist-ip

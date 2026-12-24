@@ -50,7 +50,7 @@ SmartDNS Edge is a local DNS intelligent gateway rewritten in the Rust programmi
 
 *   **12. Multi-Dimensional Physical-Level Attack Defense & Failure Self-Healing**
 
-    Forces constant-time password verification with compiler optimization bypasses, neutralizing side-channel timing attacks. Employs "silent packet dropping" during UDP traffic shedding to prevent amplification and reflection attacks. Physically truncates DoH request payloads exceeding 64KB to stop memory overflow (OOM) exploits, and enforces a strict 5-second absolute timeout on TLS handshakes. Automatically purges corrupted local persistence cache files on startup and initializes from a clean slate, ensuring the system never enters boot-crash loops due to unexpected shutdowns.
+    Forces constant-time password verification with compiler optimization bypasses, neutralizing side-channel timing attacks. Employs "silent packet dropping" during UDP traffic shedding to prevent amplification and reflection attacks. Physically truncates DoH request payloads exceeding 64KB to stop memory overflow (OOM) exploits, and enforces a strict 5-second absolute timeout on TLS handshakes. Automatically archives corrupted or version-incompatible local persistence cache files on startup and initializes from a clean slate, ensuring the system never enters boot-crash loops due to unexpected shutdowns.
 
 *   **13. Fully Native Green Cross-Platform Deployment**
 

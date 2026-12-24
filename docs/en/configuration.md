@@ -34,7 +34,7 @@
 | cache-size | Domain name result cache number | 512 | Integer ≥ 0 (0 disables the cache).<br />The cache is split into 64 shards, so the **effective capacity is rounded up to a multiple of 64**; the actual value is printed in the startup log | cache-size 65536 |
 | cache-persist | Enable persist cache | no | [yes\|no] (disabled by default; set `yes` explicitly) | cache-persist yes |
 | cache-file | Cache persist file | executable directory/smartdns.cache | path | cache-file /tmp/smartdns.cache |
-| cache-checkpoint-time | Cache persist time | 24 hours | seconds, 0: disable, other: persist time | cache-checkpoint-time 0 |
+| cache-checkpoint-time | Cache persist time | 24 hours | seconds. 0 disables periodic persistence; any other positive integer is the interval (no extra range check) | cache-checkpoint-time 0 |
 | tcp-idle-time | TCP connection idle timeout | 120 | seconds, integer | tcp-idle-time 120 |
 | rr-ttl | Domain name TTL | Remote result | number greater than 0. May be written inside a `group-begin` rule group (domain rule > group > global). When a group sets it, that group's `rr-ttl-min`/`rr-ttl-max` follow it | rr-ttl 600 |
 | rr-ttl-min | Domain name Minimum TTL | falls back to `rr-ttl` | number greater than 0. **Falls back to `rr-ttl` when unset**. May be written inside a `group-begin` rule group (group > global) | rr-ttl-min 60 |
@@ -103,7 +103,7 @@
 | force-qtype-SOA | force the given record types to return SOA (multiple type ids; `-` prefix clears) | None | `[qtype \| start-end \| ...]`, `-` prefix clears | force-qtype-SOA 65 28<br />force-qtype-SOA - |
 | force-no-CNAME | Never return CNAME to clients; A/AAAA are flattened to the final address | no | [yes\|no]. May be written inside a `group-begin` rule group, and `bind ... -force-no-cname` enables it for a single listener (bind level > group level > global).<br />Flattening only happens when the target records are actually present; if the reply still only carries CNAME, it is returned unchanged so a usable answer is never emptied | force-no-CNAME yes |
 | prefetch-domain | Domain prefetch (refresh the cache in the background ahead of expiry) | no | [yes\|no]. May be written inside a `group-begin` rule group (group > global), affecting only whether that group's replies are scheduled | prefetch-domain yes |
-| serve-expired | Whether an expired cache entry may still be served | yes | [yes\|no], replied with TTL 0. May be written inside a `group-begin` rule group (group > global), affecting only that group | serve-expired yes |
+| serve-expired | Whether an expired cache entry may still be served | yes | [yes\|no], the reply TTL comes from `serve-expired-reply-ttl` (default 5 s). May be written inside a `group-begin` rule group (group > global), affecting only that group | serve-expired yes |
 | serve-expired-ttl | Cache serve expired limit TTL | 86400 | seconds | serve-expired-ttl 604800 |
 | serve-expired-reply-ttl | TTL advertised when replying with expired data | 5 | seconds. May be written inside a `group-begin` rule group (group > global) | serve-expired-reply-ttl 5 |
 | serve-expired-prefetch-time | Prefetch timeout | 21600 | seconds. After cache expires, if accessed within this time (default 6h), it serves stale cache instantly and triggers async background renew. | serve-expired-prefetch-time 21600 |
