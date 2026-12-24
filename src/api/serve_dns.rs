@@ -272,7 +272,7 @@ struct QueryParam {
     /// 根本走不到下面的分支（这就是"只加解码分支不够"的原因）。
     name: Option<String>,
 
-    /// Query type (either a numeric value or text ↗).
+    /// Query type, by text name only (e.g. `A`, `AAAA`, `HTTPS`; case-insensitive).
     #[serde(default = "QueryParam::default_query_type", rename = "type")]
     query_type: String,
 
