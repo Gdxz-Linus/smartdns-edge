@@ -12,9 +12,9 @@ pub struct LogConfig {
 
     /// set log level
     ///
-    /// log-level [level], level=fatal, error, warn, notice, info, debug
+    /// log-level [level], level=fatal, error, warn, notice, info, debug, off
     #[serde(with = "serde_opt_str")]
-    pub level: Option<crate::log::Level>,
+    pub level: Option<crate::log::LevelFilter>,
 
     /// file path of log file.
     pub file: Option<PathBuf>,

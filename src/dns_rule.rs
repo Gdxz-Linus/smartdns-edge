@@ -135,8 +135,38 @@ impl DomainRuleMap {
             }
         }
 
+        fn wildcard_type_priority(name: &WildcardName) -> u8 {
+            match name {
+                WildcardName::Default(_) => 0,
+                WildcardName::Suffix(_) => 1,
+                WildcardName::Sub(_, _) => 2,
+                WildcardName::Full(_) => 3,
+            }
+        }
+
+        fn zone_parent(name: &WildcardName) -> crate::libdns::proto::rr::Name {
+            match name {
+                WildcardName::Sub(_, n) | WildcardName::Suffix(n) => n.clone(),
+                WildcardName::Default(n) | WildcardName::Full(n) => n.base_name(),
+            }
+        }
+
         let mut rule_items = name_rule_map.into_iter().collect::<Vec<_>>();
-        rule_items.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        rule_items.sort_by(|(a, ..), (b, ..)| {
+            a.deref()
+                .iter()
+                .count()
+                .cmp(&b.deref().iter().count())
+                .then_with(|| {
+                    if a.deref() == b.deref() {
+                        wildcard_type_priority(a)
+                            .cmp(&wildcard_type_priority(b))
+                            .then_with(|| a.cmp(b))
+                    } else {
+                        a.cmp(b)
+                    }
+                })
+        });
 
         let mut rules = DomainMap::default();
 
@@ -146,7 +176,11 @@ impl DomainRuleMap {
                 .or_insert_with(|| Arc::new(v))
                 .clone();
 
-            let zone = rules.find(&name.base_name()).cloned();
+            let parent = zone_parent(&name);
+            let zone = rules
+                .find(&parent)
+                .cloned()
+                .filter(|node: &Arc<DomainRuleTreeNode>| node.name() != &name);
 
             let node = DomainRuleTreeNode { name, rule, zone };
             rules.insert(node.name.clone(), node.into());
@@ -269,12 +303,28 @@ impl From<&Name> for crate::collections::TrieKey<Name> {
 mod tests {
 
     use crate::config::{AddressRule, AddressRuleValue};
+    use crate::libdns::proto::rr::Name;
     use std::{
         net::{Ipv4Addr, Ipv6Addr},
         ptr,
     };
 
     use super::*;
+
+    fn rule_map(domain_rules: &DomainRules) -> DomainRuleMap {
+        DomainRuleMap::create(
+            &mut Default::default(),
+            domain_rules,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+    }
 
     #[test]
     fn test_address_rule_multi_ip_merge() {
@@ -530,5 +580,128 @@ mod tests {
             .find(&"www.example.com".parse().unwrap())
             .expect("www.example.com rule should exist");
         assert_eq!(rule.get(|n| n.rr_ttl), Some(30));
+    }
+
+    #[test]
+    fn wildcard_sub_rule_inherits_parent_domain_rule() {
+        let domain_rules = vec![
+            ConfigForDomain {
+                domain: "example.com".parse().unwrap(),
+                config: DomainRule {
+                    no_cache: Some(true),
+                    ..Default::default()
+                },
+            },
+            ConfigForDomain {
+                domain: "*.example.com".parse().unwrap(),
+                config: DomainRule {
+                    rr_ttl: Some(60),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let map = rule_map(&domain_rules);
+
+        let rule = map
+            .find(&"www.example.com".parse().unwrap())
+            .expect("*.example.com rule should exist");
+        assert_eq!(rule.name(), &"*.example.com".parse().unwrap());
+        assert_eq!(rule.get(|n| n.no_cache), Some(true));
+    }
+
+    #[test]
+    fn wildcard_suffix_rule_inherits_parent_domain_rule() {
+        let domain_rules = vec![
+            ConfigForDomain {
+                domain: "example.com".parse().unwrap(),
+                config: DomainRule {
+                    no_cache: Some(true),
+                    ..Default::default()
+                },
+            },
+            ConfigForDomain {
+                domain: "+.example.com".parse().unwrap(),
+                config: DomainRule {
+                    rr_ttl: Some(60),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let map = rule_map(&domain_rules);
+
+        let rule = map
+            .find(&"www.example.com".parse().unwrap())
+            .expect("+.example.com rule should exist");
+        assert_eq!(rule.name(), &"+.example.com".parse().unwrap());
+        assert_eq!(rule.get(|n| n.no_cache), Some(true));
+    }
+
+    #[test]
+    fn wildcard_rule_without_parent_has_no_zone() {
+        let domain_rules = vec![ConfigForDomain {
+            domain: "*.example.com".parse().unwrap(),
+            config: DomainRule {
+                rr_ttl: Some(60),
+                ..Default::default()
+            },
+        }];
+
+        let map = rule_map(&domain_rules);
+
+        let rule = map
+            .find(&"www.example.com".parse().unwrap())
+            .expect("*.example.com rule should exist");
+        assert_eq!(rule.name(), &"*.example.com".parse().unwrap());
+        assert!(rule.zone().is_none());
+    }
+
+    #[test]
+    fn full_wildcard_zone_parent_remains_unchanged() {
+        let domain_rules = vec![
+            ConfigForDomain {
+                domain: "com".parse().unwrap(),
+                config: DomainRule {
+                    no_cache: Some(true),
+                    ..Default::default()
+                },
+            },
+            ConfigForDomain {
+                domain: "example.com".parse().unwrap(),
+                config: DomainRule {
+                    rr_ttl: Some(60),
+                    ..Default::default()
+                },
+            },
+            ConfigForDomain {
+                domain: "-.example.com".parse().unwrap(),
+                config: DomainRule::default(),
+            },
+        ];
+
+        let map = rule_map(&domain_rules);
+
+        let rule = map
+            .find(&"example.com".parse().unwrap())
+            .expect("-.example.com rule should exist");
+        assert_eq!(rule.name(), &"-.example.com".parse().unwrap());
+        assert_eq!(
+            rule.zone().map(|zone| zone.name()),
+            Some(&"com".parse().unwrap())
+        );
+        assert_eq!(rule.get(|n| n.no_cache), Some(true));
+        assert_eq!(rule.get(|n| n.rr_ttl), None);
+    }
+
+    #[test]
+    fn domain_map_wildcard_matches_uppercase_query() {
+        let mut map = DomainMap::default();
+        map.insert("*.example.com".parse::<WildcardName>().unwrap(), 60);
+
+        assert_eq!(
+            map.find(&Name::from_ascii("WWW.EXAMPLE.COM").unwrap()),
+            Some(&60)
+        );
     }
 }

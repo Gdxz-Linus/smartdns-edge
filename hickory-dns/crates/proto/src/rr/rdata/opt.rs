@@ -217,13 +217,7 @@ impl OPT {
 
 impl PartialEq for OPT {
     fn eq(&self, other: &Self) -> bool {
-        let matching_elements_count = self
-            .options
-            .iter()
-            .filter(|entry| other.options.contains(entry))
-            .count();
-        matching_elements_count == self.options.len()
-            && matching_elements_count == other.options.len()
+        self.options == other.options
     }
 }
 
@@ -867,12 +861,12 @@ mod tests {
         let opt = read_rdata.unwrap();
         let options = vec![
             (
-                EdnsCode::Subnet,
-                EdnsOption::Subnet("0.0.0.0/0".parse().unwrap()),
-            ),
-            (
                 EdnsCode::Cookie,
                 EdnsOption::Unknown(10, vec![0x0b, 0x64, 0xb4, 0xdc, 0xd7, 0xb0, 0xcc, 0x8f]),
+            ),
+            (
+                EdnsCode::Subnet,
+                EdnsOption::Subnet("0.0.0.0/0".parse().unwrap()),
             ),
             (EdnsCode::Keepalive, EdnsOption::Unknown(11, vec![])),
         ];
@@ -914,6 +908,23 @@ mod tests {
         ];
         let options = OPT::new(options);
         assert_eq!(opt, options);
+    }
+
+    #[test]
+    fn test_opt_equality_is_ordered() {
+        let code = EdnsCode::Unknown(15);
+        let a = EdnsOption::Unknown(15, vec![0x01]);
+        let b = EdnsOption::Unknown(15, vec![0x02]);
+
+        let duplicate_a = OPT::new(vec![(code, a.clone()), (code, a.clone())]);
+        let a_b = OPT::new(vec![(code, a.clone()), (code, b.clone())]);
+        assert_ne!(duplicate_a, a_b);
+
+        let a_b_again = OPT::new(vec![(code, a.clone()), (code, b.clone())]);
+        assert_eq!(a_b, a_b_again);
+
+        let b_a = OPT::new(vec![(code, b), (code, a)]);
+        assert_ne!(a_b, b_a);
     }
 
     #[test]

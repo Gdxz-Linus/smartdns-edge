@@ -12,7 +12,7 @@ use crate::{
         Name, RecordType,
         rdata::{HTTPS, SRV},
     },
-    log::Level,
+    log::LevelFilter,
     proxy::ProxyConfig,
     third_ext::serde_str,
 };
@@ -48,9 +48,9 @@ pub const MAX_REPLY_IP_NUM_MAX: u8 = 16;
 /// 🔐 编号 57：原来解析直接吃 `u8`（0-255），注释与文档写的是 1~16，但从不校验 ——
 /// 写 200 与写 16 都"合法"却行为不同，用户无从判断哪个才对。
 /// 这里夹到文档声明的范围并告警，与 `sanitize_ttl` 同构。
-pub fn sanitize_max_reply_ip_num(v: u8) -> u8 {
-    let clamped = v.clamp(1, MAX_REPLY_IP_NUM_MAX);
-    if clamped != v {
+pub fn sanitize_max_reply_ip_num(v: u64) -> u8 {
+    let clamped = v.clamp(1, MAX_REPLY_IP_NUM_MAX as u64) as u8;
+    if v != clamped as u64 {
         crate::log::warn!(
             "the value {v} of max-reply-ip-num is outside the documented range 1..={MAX_REPLY_IP_NUM_MAX}; {clamped} is applied"
         );
@@ -381,10 +381,17 @@ pub struct Config {
     pub client_rules: Vec<ClientRule>,
 }
 
+/// `-ip-alias` / `ip-alias` 的目标：IP 列表，或 `ip-set:名字` 指向命名的 IP 集合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpAliasTarget {
+    List(Arc<[IpAddr]>),
+    Set(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpAlias {
     pub ip: IpOrSet,
-    pub to: Arc<[IpAddr]>,
+    pub to: IpAliasTarget,
 }
 
 /// 🔐 Q18 `group-begin <组名> [-inherit <另一组|none|parent|default>]`
@@ -412,8 +419,8 @@ pub struct IpRules {
     pub whitelist: bool,
     pub bogus: bool,
     pub ignore: bool,
-    /// `-ip-alias`：把这段 IP 映射成这些 IP
-    pub alias: Option<Arc<[IpAddr]>>,
+    /// `-ip-alias`：把这段 IP 映射成这些 IP，或 `ip-set:名字` 指向的 IP 集合
+    pub alias: Option<IpAliasTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,5 +668,13 @@ mod tests {
         assert_eq!(sanitize_max_reply_ip_num(16), 16);
         assert_eq!(sanitize_max_reply_ip_num(17), 16);
         assert_eq!(sanitize_max_reply_ip_num(200), 16);
+    }
+
+    #[test]
+    fn sanitize_max_reply_ip_num_wide_values() {
+        assert_eq!(sanitize_max_reply_ip_num(300), 16);
+        assert_eq!(sanitize_max_reply_ip_num(u64::MAX), 16);
+        assert_eq!(sanitize_max_reply_ip_num(0), 1);
+        assert_eq!(sanitize_max_reply_ip_num(16), 16);
     }
 }

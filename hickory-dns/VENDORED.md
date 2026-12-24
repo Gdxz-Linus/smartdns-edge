@@ -321,6 +321,28 @@ NXDomain 应答快速返回 Bogus（修复前该测试会死循环超时）。
 - **编号 167**（内嵌 `hickory-dns/crates/resolver/src/name_server/name_server.rs`）：`send` 收到应答即置
   `Established`（原来放在 `result?` 之后，rcode 错误时早退跳过）；新增单测。
 
+### 4.17 源码审查 A 档 P2 第 8 批 · SVCB 参数校验（2026-12-22，编号 187/191/192/193）
+
+**文件**：`crates/proto/src/rr/rdata/svcb.rs`
+
+- **编号 187**：`Mandatory::read` 按 RFC 9460 §8 校验键号严格递增，并拒绝把 `Mandatory`（键 0）列入自身；重复、乱序与自列均返回 `ProtoError`。`Mandatory::emit` 同样校验严格递增与自列，**不自动排序**：自动排序会静默改写调用方数据（`PartialEq` 不一致），并与现有 `SVCB::emit` 对 `svc_params` 的顺序校验及 `test_encode_decode_svcb_bad_order` 冲突。
+- **编号 191**：`Alpn::read` 对每个 alpn-id 校验 `1..=255` 字节（`!is_empty() && len <= 255`），拒绝零长度条目；后续 UTF-8 解码保持不变。
+- **编号 192**：`IpHint::read` 在循环后拒绝空列表，`ipv4hint` / `ipv6hint` 必须至少包含一个地址。
+- **编号 193**：`SvcParamValue::read` 按 key 解码完值后统一检查内部 decoder 是否为空；`port` 长度不为 2 等「值长度与内容不符」的多余字节情况均返回错误。
+- **新增单测**（同文件 `mod tests`）：`Mandatory` 乱序/重复/自列拒绝与严格递增通过，`Mandatory::emit` 乱序/自列拒绝与递增通过，`Alpn` 零长度拒绝与正常 `h2` 通过，`IpHint<A>` 空列表拒绝与 4 字节地址通过，`SvcParamValue` Port 长度 3 拒绝与长度 2 通过。
+- **测试数据同步**（`crates/proto/tests/test-data/fuzz-prior-to-pointer.rdata`）：该 fuzz 样本里有 4 条 SVCB/HTTPS 记录，其 `mandatory` 值为 `[256, 0, 257]`，同时违反 RFC 9460 §8「键号严格递增」与「不得自列」两条 MUST，收紧后 `prior_to_pointer` 测试会失败。已把这 4 处的 6 字节值改为合法的 3 键递增列表 `0x0001 0x0002 0x0003`（长度与所有指针偏移完全不变，20 个字节变化）；测试原意（指针解析回归）保留。用户拍板「A」。
+- **结论：不升级上游**。已对照 `hickory-proto 0.26.4` 源码，四条均未修：`Mandatory::read` 仍只 push 不校验、`emit` 的 `// TODO: order by key value` 仍在，`Alpn::read` 仍用 `unverified`，`IpHint::read` 仍无空列表拒绝，且无 `SvcParamValue::read` 的统一尾部检查。另外 0.26.0 起传输层拆出 `hickory-net`，整包替换会打断主程序 `src/libdns` / `src/server` 的大量导入，且本地 16 项加固上游多数没有（详见方案文档）。
+
+### 4.18 源码审查 A 档 P2 第 9 批 · 显示与相等性（2026-12-22，编号 188/189/190）
+
+**文件**：`crates/proto/src/rr/rdata/svcb.rs`、`crates/proto/src/rr/rdata/opt.rs`、`crates/proto/src/rr/rdata/csync.rs`
+
+- **编号 188**：`SvcParamKey::Unknown` 的 `Display` 从 `unknown{val}` 改为 `key{val}`，符合 RFC 9460 §2.1 的 unknown-key 文本格式；`FromStr` 经 `From<u16>` 映射，改后 `SvcParamKey::Unknown(100)` 显示为 `key100` 并可解析回原值。
+- **编号 189**：`OPT::eq` 由计数式改为 `self.options == other.options`（用户拍板 A：按有序列表逐项比较）。修复重复项误判（`[A,A]` 与 `[A,B]` 不再相等），与上游 main 的 derive 有序比较语义一致；选项顺序不同（`[A,B]` 与 `[B,A]`）不再相等。
+- **编号 190**：`CSYNC::read_data` 的 flags 保留位掩码从 `0b1111_1100` 改为 `0b1111_1111_1111_1100`，与同文件 `flags()` 一致；高 8 位未知标志（如 `0x0100`）被拒绝并返回 `UnrecognizedCsyncFlags`。
+- **新增单测**：`svcb_key_unknown_display_roundtrip`（188 显示与往返）、`test_opt_equality_is_ordered`（189 重复项、相同顺序与逆序）、`test_csync_rejects_high_unknown_flag_and_accepts_known_flags`（190 高位未知标志拒绝、flags=3 正常）。
+- **上游对照（hickory-proto 0.26.4，按方案文档第二节实测）**：188 的 `Unknown(val)` 仍显示为 `unknown{val}`，190 的掩码仍是 `0b1111_1100`，二者未修；189 上游 0.26.4 的 `opt.rs` 无自定义 `PartialEq for OPT`，为 derive 的有序比较（与本次方案 A 语义一致），本地计数式是既有本地差异。
+
 ### 4.6 拷进来时就带着的改动（**不是我们改的**，内容已无法追溯）
 
 这份副本**不是干净的上游快照**（第 2 节已证明）。除了我们改的那几处之外，还有一批文件在**拷贝进来的时候就已经被人改过**了 —— 我们没有它们的原始版本可比对，也没法说清"改了哪些、为什么改"。所以这一节只做一件事：**把范围写清楚**，免得以后有人误以为"这个目录就等于上游原版"。
@@ -401,3 +423,15 @@ grep -rlP '[\x{4e00}-\x{9fff}]' hickory-dns/crates/
   就等于失去了唯一能说明"里面有什么"的记录 —— **这是本目录维护上唯一真正的红线**。
 - **补充（2026-09-17）：第 4.6 节是"边界声明"**：那 8 个 `resolver` 文件的改动是**拷贝进来时就带着**的、
   内容不可追溯，它们**不在账本内**。别把它们当上游原版，也别拿它们去跟上游比对（理由与复核命令都在 4.6 节）。
+
+### 4.19 源码审查 A 档 P2 第 10 批 · Resolver 收尾（2026-12-22，编号 153/165/166/169）
+
+**文件**：`crates/proto/src/xfer/retry_dns_handle.rs`、`crates/resolver/src/cache.rs`、`crates/resolver/src/caching_client.rs`、`crates/resolver/src/name_server/connection_provider.rs`
+
+- **编号 153**：`RetrySendStream::poll_next` 在 `remaining_attempts == 0 || !e.should_retry()` 提前返回之后，不再按 `e.attempted()` 判断，而是无条件扣减 `remaining_attempts`，使 Busy 也计入尝试次数；原有 64~4096 轮 `busy_poll_cooldown` 冷却逻辑保留。`ProtoError::attempted()` 的公开语义不变；由于零次数的提前返回在前，扣减不会下溢。持续 Busy 有限次后返回 `Err(Busy)`，不再无限 Pending 空转。
+- **编号 165**：`ResponseCache` 新增 `pub(crate) fn positive_response_ttl_bounds`（转发 `TtlConfig::positive_response_ttl_bounds`）；`CachingClient::cache` 在构造首次 `Lookup` 前按查询类型取 positive TTL 上下限并 clamp 每条记录的 TTL，再计算 `valid_until` 并入缓存，首次返回与缓存命中的记录 TTL 口径一致。
+- **编号 166**：`CachingClient::cname` 使用调用方原始 `query` 和链尾结果的 `records`/`valid_until` 重建 `Lookup`，再返回并按原始 `query` 入缓存；`Lookup::query()` 保留调用方查询，不再指向 CNAME 链尾。
+- **编号 169**：`name_server/connection_provider.rs` 抽出 `#[cfg(feature = "__tls")] fn tls_config_for_dot(opts)` 并用于 TLS 分支，删除强制 `enable_sni = false`，原样传递 `opts.tls_config`；`crates/resolver/src/tls.rs` 不在模块树（未参与编译），未改动。
+- **新增/更新单测**：`xfer::retry_dns_handle::test::test_busy_retry_has_cooldown` 更新为验证前 64 次 poll 仍处于冷却 Pending、持续 Busy 在有限次 poll 内返回 `Err(Busy)`，并覆盖 `attempts=0` 边界；新增 `caching_client::tests::test_first_response_respects_positive_ttl_bounds`（positive max=60 / min=30 与 `valid_until`）、`caching_client::tests::test_cname_lookup_preserves_original_query`（返回与缓存均保留原始查询）、`name_server::connection_provider::tests::test_tls_config_for_dot_preserves_sni`（`enable_sni` true/false 原样传递，`#[cfg(feature = "__tls")]`）。
+- **主程序不走到**：全仓业务代码无 hickory `Resolver`、`CachingClient`、`RetryDnsHandle`、`NameServerPool` 引用；主程序 DNS 客户端是 `src/dns_client.rs` 的 `NameServerGroup` 与 `src/libdns/custom/connection_provider.rs`，本批只影响 hickory 高层 API。
+- **上游对照**（按方案文档对照 hickory 0.26.4）：编号 153 上游 Busy 仍不扣尝试次数；编号 166 上游仍返回链尾 `Lookup::query()`；编号 169 上游仍强制 `enable_sni = false`；编号 165 上游已使用 `clamp_positive_ttls` 语义，本批对本副本就地补齐。四条均就地修，不升级上游。

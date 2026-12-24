@@ -213,6 +213,67 @@ impl DnsClientBuilder {
                 .insert(server_config);
         }
 
+        // 编号 32：消费 `nameserver /域名/组` 填进来的 resolve_group，
+        // 为每个被引用的服务器组建立专用 bootstrap resolver。
+        let resolve_groups: HashSet<String> = server_infos
+            .iter()
+            .filter_map(|info| info.resolve_group.clone())
+            .collect();
+
+        let mut resolve_bootstraps = HashMap::<String, Arc<BootstrapResolver>>::new();
+        for group_name in &resolve_groups {
+            let matching_group = if group_name.eq_ignore_ascii_case("default") {
+                server_config_groups.get(&None)
+            } else {
+                server_config_groups
+                    .iter()
+                    .find(|(name, _)| {
+                        name.is_some_and(|name| name.eq_ignore_ascii_case(group_name))
+                    })
+                    .map(|(_, group)| group)
+            };
+
+            let members = matching_group
+                .into_iter()
+                .flat_map(|group| group.iter())
+                .filter(|info| info.server.has_ip())
+                .copied()
+                .collect::<Vec<_>>();
+
+            if members.is_empty() {
+                warn!(
+                    "resolve-group bootstrap for group `{}`: no ip-based server found in that group, falling back to the global bootstrap",
+                    group_name
+                );
+                continue;
+            }
+
+            let addresses = members
+                .iter()
+                .map(|info| info.server.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            info!(
+                "resolve-group bootstrap for group `{}`: {}",
+                group_name, addresses
+            );
+
+            let servers = members
+                .iter()
+                .flat_map(|info| make_server(*info, None, false))
+                .collect();
+
+            let group = NameServerGroup {
+                resolver_opts: bootstrap.resolver_opts.clone(),
+                servers,
+            };
+
+            resolve_bootstraps.insert(
+                group_name.to_ascii_lowercase(),
+                Arc::new(BootstrapResolver::new(group.into())),
+            );
+        }
+
         let mut server_groups = HashMap::with_capacity(server_config_groups.len());
         let mut default_group_servers = (*bootstrap).clone();
 
@@ -222,7 +283,13 @@ impl DnsClientBuilder {
             let servers = group
                 .iter()
                 .flat_map(|server_config| {
-                    make_server(*server_config, Some(bootstrap.clone()), false)
+                    let resolver = server_config
+                        .resolve_group
+                        .as_deref()
+                        .and_then(|g| resolve_bootstraps.get(&g.to_ascii_lowercase()))
+                        .cloned()
+                        .unwrap_or_else(|| bootstrap.clone());
+                    make_server(*server_config, Some(resolver), false)
                 })
                 .collect();
 
@@ -250,29 +317,7 @@ impl DnsClientBuilder {
         // 去掉它的理由与建连路径那次相同（**内网上游会被永久判死**、
         // 隐私暴露、审计噪声），详见 `libdns/custom/connection_provider.rs` 里的说明。
         //
-        // 另外这里本来就**丢掉全部结果**（`join_all` 的返回值没有使用），
-        // 所以预热从没影响过任何判断：上游可用与否完全由真实查询决定。
-        // 去掉后，连接改为在首次真实查询时建立 —— 代价只是第一个查询多一次建连往返，
-        // 而收益是内网上游不再被这个固定域名卡住。
-
-        // 🔐 问题 46：**不再做启动预热**。
-        //
-        // 原来这里会对每个上游发一条固定的 `example.com` A 查询来"预热"。
-        // 去掉它的理由与建连路径那次相同（**内网上游会被永久判死**、
-        // 隐私暴露、审计噪声），详见 `libdns/custom/connection_provider.rs` 里的说明。
-        //
-        // 另外这里本来就**丢掉全部结果**（`join_all` 的返回值没有使用），
-        // 所以预热从没影响过任何判断：上游可用与否完全由真实查询决定。
-        // 去掉后，连接改为在首次真实查询时建立 —— 代价只是第一个查询多一次建连往返，
-        // 而收益是内网上游不再被这个固定域名卡住。
-
-        // 🔐 问题 46：**不再做启动预热**。
-        //
-        // 原来这里会对每个上游发一条固定的 `example.com` A 查询来"预热"。
-        // 去掉它的理由与建连路径那次相同（**内网上游会被永久判死**、
-        // 隐私暴露、审计噪声），详见 `libdns/custom/connection_provider.rs` 里的说明。
-        //
-        // ⚠️ 顺带一个**原来就有的缺陷**：这行写的是 `server_groups.values()`，
+        // ⚠️ 顺带一个**原来就有的缺陷**：原来的预热循环用的是 `server_groups.values()`，
         // 而**未命名的默认组被存进的是 `default_group_servers`、不在 `server_groups` 里** ——
         // 所以默认组的上游从来没被启动预热碰过（只有写了 `-group` 的命名组才会）。
         // 这也意味着"预热"的行为本来就不一致；一并去掉后这种不一致也消失了。

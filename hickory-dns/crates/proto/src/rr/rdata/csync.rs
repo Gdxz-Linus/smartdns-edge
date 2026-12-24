@@ -145,7 +145,7 @@ impl<'r> RecordDataDecodable<'r> for CSYNC {
 
         let flags: u16 = decoder
             .read_u16()?
-            .verify_unwrap(|flags| flags & 0b1111_1100 == 0)
+            .verify_unwrap(|flags| flags & 0b1111_1111_1111_1100 == 0)
             .map_err(|flags| ProtoError::from(ProtoErrorKind::UnrecognizedCsyncFlags(flags)))?;
 
         let immediate: bool = flags & 0b0000_0001 == 0b0000_0001;
@@ -232,5 +232,33 @@ mod tests {
         let restrict = Restrict::new(bytes.len() as u16);
         let read_rdata = CSYNC::read_data(&mut decoder, restrict).expect("Decoding error");
         assert_eq!(rdata, read_rdata);
+    }
+
+    #[test]
+    fn test_csync_rejects_high_unknown_flag_and_accepts_known_flags() {
+        let types = [RecordType::A, RecordType::NS, RecordType::AAAA];
+        let rdata = CSYNC::new(123, true, true, types);
+
+        let mut bytes = Vec::new();
+        let mut encoder: BinEncoder<'_> = BinEncoder::new(&mut bytes);
+        rdata.emit(&mut encoder).unwrap();
+        let bytes = encoder.into_bytes();
+
+        let mut decoder: BinDecoder<'_> = BinDecoder::new(bytes.as_slice());
+        let decoded = CSYNC::read_data(&mut decoder, Restrict::new(bytes.len() as u16))
+            .expect("known flags must decode");
+        assert_eq!(decoded.flags(), 3);
+        assert_eq!(decoded, rdata);
+
+        let mut bad_flags = bytes.clone();
+        bad_flags[4] = 0x01;
+        bad_flags[5] = 0x00;
+        let mut decoder: BinDecoder<'_> = BinDecoder::new(bad_flags.as_slice());
+        let err = CSYNC::read_data(&mut decoder, Restrict::new(bad_flags.len() as u16))
+            .expect_err("unknown high flag must be rejected");
+        assert!(
+            matches!(err.kind(), ProtoErrorKind::UnrecognizedCsyncFlags(0x0100)),
+            "unexpected error: {err}"
+        );
     }
 }

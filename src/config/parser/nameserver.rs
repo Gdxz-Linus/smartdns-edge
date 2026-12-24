@@ -12,7 +12,11 @@ impl NomParser for NameServerInfo {
             map_res(take_till1(|c: char| c.is_whitespace()), move |url: &str| {
                 let (a, b) = match (url.split_once("://"), url) {
                     (Some(parts), _) => parts,
-                    (None, "system" | "dhcp") => return DnsUrl::from_str(url),
+                    (None, kw)
+                        if kw.eq_ignore_ascii_case("system") || kw.eq_ignore_ascii_case("dhcp") =>
+                    {
+                        return DnsUrl::from_str(url);
+                    }
                     (None, _) => (default_proto, url),
                 };
                 let url: String = [a, "://", b].concat();
@@ -136,7 +140,9 @@ impl NomParser for NameServerInfo {
                                 nameserver.server.set_host(tls_host_verify);
                             }
                             url::Host::Domain(_) => {
-                                log::warn!("tls-host-verify expects an ip address host");
+                                log::warn!(
+                                    "`-tls-host-verify` only applies to ip-based upstreams (the upstream address here is already a domain, so its host name is used for certificate verification); for a domain upstream use `-host-name` to change the sni instead"
+                                );
                             }
                         },
                         None => {
@@ -544,5 +550,18 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn test_server_system_and_dhcp_are_case_insensitive() {
+        for (line, canonical) in [("server SYSTEM", "system"), ("server DHCP", "dhcp")] {
+            let (rest, server) = NameServerInfo::parse(line).unwrap();
+            assert_eq!(rest, "");
+            assert_eq!(
+                server.server,
+                DnsUrl::from_str(canonical).unwrap(),
+                "`{line}` 应解析为 {canonical} 协议，而不是普通 UDP 域名上游"
+            );
+        }
     }
 }

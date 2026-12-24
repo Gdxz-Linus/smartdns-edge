@@ -38,6 +38,12 @@ use crate::proto::{
     xfer::{Connecting, DnsExchange, DnsHandle, DnsMultiplexer},
 };
 
+#[cfg(feature = "__tls")]
+fn tls_config_for_dot(opts: &ResolverOpts) -> rustls::ClientConfig {
+    // 编号 169：尊重调用方配置（不再一刀切 enable_sni = false）。
+    opts.tls_config.clone()
+}
+
 /// Create `DnsHandle` with the help of `RuntimeProvider`.
 /// This trait is designed for customization.
 pub trait ConnectionProvider: 'static + Clone + Send + Sync + Unpin {
@@ -194,9 +200,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                     ));
                 };
 
-                let mut tls_config = options.tls_config.clone();
-                // The port (853) of DOT is for dns dedicated, SNI is unnecessary. (ISP block by the SNI name)
-                tls_config.enable_sni = false;
+                let tls_config = tls_config_for_dot(options);
 
                 let (stream, handle) = tls_client_connect_with_future(
                     tcp_future,
@@ -326,6 +330,23 @@ mod tests {
     use crate::proto::runtime::TokioRuntimeProvider;
     #[cfg(feature = "__quic")]
     use crate::proto::rustls::client_config;
+
+    #[cfg(feature = "__tls")]
+    #[test]
+    fn test_tls_config_for_dot_preserves_sni() {
+        let mut opts = crate::config::ResolverOpts::default();
+        opts.tls_config.enable_sni = true;
+        assert!(
+            super::tls_config_for_dot(&opts).enable_sni,
+            "调用方开启 SNI 时必须保留"
+        );
+
+        opts.tls_config.enable_sni = false;
+        assert!(
+            !super::tls_config_for_dot(&opts).enable_sni,
+            "调用方关闭 SNI 时必须保留"
+        );
+    }
 
     #[cfg(feature = "__h3")]
     #[tokio::test]

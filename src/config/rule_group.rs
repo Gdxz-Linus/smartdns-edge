@@ -47,7 +47,7 @@ pub struct GroupParams {
     pub dualstack_ip_allow_force_aaaa: Option<bool>,
     /// 双栈族对决的判定阈值（毫秒）
     pub dualstack_ip_selection_threshold: Option<u64>,
-    /// 一次应答最多返回几个 IP（0 = 不限）
+    /// 一次应答最多返回几个 IP（1~16，超出范围会告警并夹取；不写 = 不截断）
     pub max_reply_ip_num: Option<u8>,
 
     /// 📌 乙类（2026-09-26 铺开）：这些在**域名规则级本来就有**对应写法，

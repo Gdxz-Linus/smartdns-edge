@@ -14,6 +14,7 @@ pub fn warn_once(key: &str) -> bool {
 
 pub use tracing::dispatcher::set_default;
 use tracing::field::{Field, Visit};
+pub use tracing::level_filters::LevelFilter;
 pub use tracing::*;
 use tracing::{Dispatch, Event, Subscriber, subscriber::DefaultGuard};
 use tracing_subscriber::{
@@ -35,12 +36,16 @@ fn should_force_console(cli_level: Option<Level>) -> bool {
 }
 
 /// 合并配置级别与命令行级别：配置缺失时默认 ERROR，命令行显式给出时取更详细者。
-fn effective_level(config_level: Option<Level>, cli_level: Option<Level>) -> Level {
+///
+/// `LevelFilter::OFF` 比所有具体级别都安静；`LevelFilter` 的 `Ord` 与 `max` 一致地让
+/// 更详细的级别胜出，因此 `log-level off` 会被命令行 `-v/-q` 覆盖。
+fn effective_level(config_level: Option<LevelFilter>, cli_level: Option<Level>) -> LevelFilter {
+    let cli_level = cli_level.map(LevelFilter::from);
     match (config_level, cli_level) {
         (Some(cfg), Some(cli)) => cfg.max(cli),
         (Some(cfg), None) => cfg,
         (None, Some(cli)) => cli,
-        (None, None) => Level::ERROR,
+        (None, None) => LevelFilter::ERROR,
     }
 }
 
@@ -50,7 +55,7 @@ type MappedFile = crate::infra::mapped_file::MutexMappedFile;
 pub fn make_dispatch<P: AsRef<Path>>(
     path: P,
     enabled: bool,
-    level: Option<Level>,
+    level: Option<LevelFilter>,
     filter: Option<&str>,
     size: u64,
     num: u64,
@@ -63,6 +68,13 @@ pub fn make_dispatch<P: AsRef<Path>>(
     // 命令行要求 DEBUG 或更详细日志时强制打开控制台，避免 -v 调试时看不到输出。
     let to_console = to_console || should_force_console(cli_level);
     let level = effective_level(level, cli_level);
+
+    // `log-level off`（且命令行没有要求更详细级别）时不建立任何日志出口：
+    // 不创建目录、不打开/创建日志文件、不安装 syslog、也不写控制台。
+    if level == LevelFilter::OFF {
+        return Dispatch::none();
+    }
+    let effective_tracing_level = level.into_level().unwrap_or(Level::ERROR);
 
     // 🔐 P3：打开日志文件之前，先把它的目录准备好。
     // 以前这步是在 `build.rs` 里建 `./logs`（源码树只读时连构建都过不去），跟源码树无关的
@@ -107,7 +119,7 @@ pub fn make_dispatch<P: AsRef<Path>>(
     }
 
     let console_level = if to_console {
-        level
+        effective_tracing_level
     } else {
         cli_level.unwrap_or(Level::ERROR)
     };
@@ -138,24 +150,30 @@ pub fn make_dispatch<P: AsRef<Path>>(
 
         // 🌟 2. 核心修复：直接使用原生的 MappedFile！
         // 因为它是内存映射，速度比任何 Channel 都快，绝对不会丢弃你的 cfg.summary() 日志！
-        let file_writer = file.with_max_level(level);
+        let file_writer = file.with_max_level(effective_tracing_level);
 
         if to_console {
             internal_make_dispatch(
-                level.max(console_level),
+                effective_tracing_level.max(console_level),
                 filter,
                 file_writer.and(console_writer),
                 true,
                 syslog,
             )
         } else {
-            internal_make_dispatch(level.max(console_level), filter, file_writer, true, syslog)
+            internal_make_dispatch(
+                effective_tracing_level.max(console_level),
+                filter,
+                file_writer,
+                true,
+                syslog,
+            )
         }
     } else if to_console {
         internal_make_dispatch(console_level, filter, console_writer, true, syslog)
     } else if syslog {
         // 既不写文件也不打控制台，只送系统日志 —— 用 `io::sink()` 当占位写入端
-        internal_make_dispatch(level, filter, io::sink, false, true)
+        internal_make_dispatch(effective_tracing_level, filter, io::sink, false, true)
     } else {
         Dispatch::none()
     }
@@ -433,29 +451,76 @@ mod tests {
     #[test]
     fn effective_level_keeps_config_without_cli_and_applies_explicit_cli() {
         assert_eq!(
-            effective_level(Some(Level::ERROR), None),
-            Level::ERROR,
+            effective_level(Some(LevelFilter::ERROR), None),
+            LevelFilter::ERROR,
             "未给 -v/-q 时配置的 ERROR 不能被默认 INFO 抬高"
         );
         assert_eq!(
-            effective_level(Some(Level::ERROR), Some(Level::INFO)),
-            Level::INFO,
+            effective_level(Some(LevelFilter::ERROR), Some(Level::INFO)),
+            LevelFilter::INFO,
             "命令行显式给出级别时按原有 max 规则生效"
         );
         assert_eq!(
             effective_level(None, None),
-            Level::ERROR,
+            LevelFilter::ERROR,
             "配置与命令行都未给级别时默认 ERROR"
         );
         assert_eq!(
             effective_level(None, Some(Level::WARN)),
-            Level::WARN,
+            LevelFilter::WARN,
             "仅命令行给 -q 时使用 WARN"
         );
         assert_eq!(
-            effective_level(Some(Level::INFO), Some(Level::DEBUG)),
-            Level::DEBUG,
+            effective_level(Some(LevelFilter::INFO), Some(Level::DEBUG)),
+            LevelFilter::DEBUG,
             "命令行 -v 必须覆盖更安静的配置级别"
+        );
+        assert_eq!(
+            effective_level(Some(LevelFilter::OFF), None),
+            LevelFilter::OFF,
+            "仅配置 log-level off 时必须保持关闭"
+        );
+        assert_eq!(
+            effective_level(Some(LevelFilter::OFF), Some(Level::INFO)),
+            LevelFilter::INFO,
+            "命令行显式级别比 OFF 更详细，仍应生效"
+        );
+    }
+
+    #[test]
+    fn make_dispatch_with_off_creates_no_file_and_suppresses_output() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-log-off-{}-{nonce}", std::process::id()));
+        let path = dir.join("smartdns.log");
+
+        let dispatch = make_dispatch(
+            &path,
+            true,
+            Some(LevelFilter::OFF),
+            None,
+            1 << 20,
+            2,
+            None,
+            true,
+            false,
+        );
+        crate::log::dispatcher::with_default(&dispatch, || {
+            crate::log::error!("log-level off must suppress this error");
+        });
+
+        assert!(
+            !dir.exists(),
+            "log-level off must not create the log directory: {}",
+            dir.display()
+        );
+        assert!(
+            !path.exists(),
+            "log-level off must not create the log file: {}",
+            path.display()
         );
     }
 

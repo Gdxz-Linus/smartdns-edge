@@ -51,9 +51,19 @@ impl NomParser for WildcardName {
 impl std::str::FromStr for WildcardName {
     type Err = nom::Err<nom::error::Error<String>>;
 
+    /// 与 `impl_from_str!` 宏同口径：必须吃完整个输入，尾部还有非空白内容就报错。
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match NomParser::parse(s) {
-            Ok((_, v)) => Ok(v),
+        match NomParser::parse(s.trim()) {
+            Ok((rest, v)) => {
+                if rest.trim().is_empty() {
+                    Ok(v)
+                } else {
+                    Err(nom::Err::Error(nom::error::Error::new(
+                        rest.to_string(),
+                        nom::error::ErrorKind::Eof,
+                    )))
+                }
+            }
             Err(e) => Err(e.to_owned()),
         }
     }
@@ -160,5 +170,19 @@ mod test {
             Domain::parse("www.baidu.com 垃圾").unwrap().0.trim(),
             "垃圾"
         );
+    }
+
+    /// 编号 27：`WildcardName::from_str` 也必须吃完整个输入，不能把
+    /// `a.com,b.com` 静默截断成 `a.com`。
+    #[test]
+    fn test_wildcard_name_from_str_must_consume_all_input() {
+        use std::str::FromStr;
+
+        assert_eq!(
+            WildcardName::from_str("example.com").unwrap(),
+            WildcardName::Default("example.com".parse().unwrap())
+        );
+        assert!(WildcardName::from_str("a.com,b.com").is_err());
+        assert!(WildcardName::from_str("a.com trailing").is_err());
     }
 }

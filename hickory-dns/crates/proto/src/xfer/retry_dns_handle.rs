@@ -85,10 +85,11 @@ where
     handle: H,
     stream: <H as DnsHandle>::Response,
     remaining_attempts: usize,
-    /// 🔐 R-P3-7：Busy 退避计数。Busy 错误 `attempted()==false`（不消耗重试次数）且
-    /// `should_retry()==true`——原实现立即 clone 重发并立即再 poll，形成无出口的
-    /// 紧热循环（CPU 100%，单任务锁死）。这里按 2 的幂穿插"让出轮"：两次重发之间
-    /// 穿插 64~4096 次让出（执行器得以运行其它任务），把空转稀释为低频探测。
+    /// 🔐 R-P3-7 + 编号 153：Busy 退避计数。Busy 的 `should_retry()==true`，原实现因
+    /// `attempted()==false` 不消耗重试次数，持续 Busy 时形成无出口的紧热循环
+    /// （CPU 100%，单任务锁死）。这里按 2 的幂穿插"让出轮"：两次重发之间穿插
+    /// 64~4096 次让出（执行器得以运行其它任务），并让 Busy 也计入尝试次数，
+    /// 耗尽后返回 `Err(Busy)`。
     /// 注：精确时间退避需要 Time 抽象（见 runtime.rs），no_std 兼容下留待上游重构。
     busy_poll_cooldown: u32,
     /// 🔐 R-P3-7：Busy 退避的幂次（0..=6），连续 Busy 时递增（让出轮 64 → 4096）。
@@ -121,9 +122,10 @@ impl<H: DnsHandle + Unpin> Stream for RetrySendStream<H> {
                         return Poll::Ready(Some(Err(e)));
                     }
 
-                    if e.attempted() {
-                        self.remaining_attempts -= 1;
-                    }
+                    // 编号 153：Busy 也计入尝试次数（原来 `attempted()` 对 Busy 返 false，
+                    // 持续 Busy 时 remaining_attempts 永不减 → 无限空转）。
+                    // 前面已检查 remaining_attempts == 0，这里不会下溢。
+                    self.remaining_attempts -= 1;
 
                     // 🔐 R-P3-7：Busy 退避——让出轮数按 2 的幂递增（64 起步、4096 封顶），
                     // 消除"立即重发→立即失败"的无出口热循环。
@@ -203,11 +205,10 @@ mod test {
         assert_eq!(result.id(), 1); // this is checking the number of iterations the TestClient ran
     }
 
-    /// 🔐 R-P3-7：Busy 重试必须带冷却（回归测试）。
+    /// 🔐 R-P3-7 + 编号 153：Busy 重试既要有冷却，也必须计入尝试次数。
     ///
-    /// 持续返回 Busy 的客户端：修复前每次 poll 都立即重发并立即再 poll（紧热循环）；
-    /// 修复后两次重发之间穿插 64..=4096 次让出轮，连续驱动 1000 次仍应处于冷却期
-    /// （不应产生任何实际结果）。
+    /// 持续返回 Busy 的客户端：冷却机制让前若干次 poll 处于 Pending；但 Busy 不能
+    /// 无限空转，在有限次重试后会耗尽 `remaining_attempts` 并返回 `Err(Busy)`。
     #[test]
     fn test_busy_retry_has_cooldown() {
         use core::task::Waker;
@@ -216,8 +217,7 @@ mod test {
         #[derive(Clone)]
         struct BusyClient;
         impl DnsHandle for BusyClient {
-            type Response =
-                Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin>;
+            type Response = Box<dyn Stream<Item = Result<DnsResponse, ProtoError>> + Send + Unpin>;
             fn send(&self, _: DnsRequest) -> Self::Response {
                 Box::new(once(err(ProtoError::from(ProtoErrorKind::Busy))))
             }
@@ -230,12 +230,39 @@ mod test {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        // 驱动 1000 次 poll：修复前是紧热循环；修复后始终处于冷却期
-        for _ in 0..1000 {
+        // 冷却仍然存在：最初若干次 poll 必须处于 Pending，不能立即重发。
+        for _ in 0..64 {
+            assert!(
+                matches!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Pending),
+                "Busy 冷却期内不应立即返回结果"
+            );
+        }
+
+        // 但重试次数有限：持续 Busy 必须在有限次 poll 内返回 Err(Busy)。
+        let mut finished = None;
+        for poll in 65..=10_000 {
             match Pin::new(&mut stream).poll_next(&mut cx) {
                 Poll::Pending => {}
-                other => panic!("Busy 冷却期内不应产生结果，实际: {other:?}"),
+                Poll::Ready(Some(Err(e))) => {
+                    finished = Some((poll, e));
+                    break;
+                }
+                other => panic!("预期最终返回 Err(Busy)，实际为 {other:?}"),
             }
+        }
+
+        let (poll, err) = finished.expect("持续 Busy 应在有限次 poll 内结束");
+        assert!(
+            matches!(err.kind(), ProtoErrorKind::Busy),
+            "应在第 {poll} 次 poll 返回 Busy，实际错误: {err}"
+        );
+
+        // 边界：剩余次数为 0 时不应下溢或进入冷却，首次 Busy 直接返回。
+        let mut stream =
+            RetryDnsHandle::new(BusyClient, 0).send(DnsRequest::from(Message::query()));
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Err(e))) => assert!(matches!(e.kind(), ProtoErrorKind::Busy)),
+            other => panic!("剩余次数为 0 时应立即返回 Busy，实际为 {other:?}"),
         }
     }
 

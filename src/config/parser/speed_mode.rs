@@ -39,7 +39,13 @@ impl NomParser for SpeedCheckMode {
 
         let none = value(None, tag_no_case("none"));
         let ping = value(Ping, tag_no_case("ping"));
-        let tcp = map(preceded(tag_no_case("tcp"), preceded(char(':'), u16)), Tcp);
+        let tcp = map(
+            preceded(
+                tag_no_case("tcp"),
+                map(opt(preceded(char(':'), u16)), |r| r.unwrap_or(80)),
+            ),
+            Tcp,
+        );
         let https = map(
             preceded(
                 tag_no_case("https"),
@@ -69,7 +75,10 @@ mod tests {
         assert_eq!(SpeedCheckMode::parse("https"), Ok(("", Https(443))));
         assert_eq!(SpeedCheckMode::parse("https:8443"), Ok(("", Https(8443))));
 
-        assert!(SpeedCheckMode::parse("tcp").is_err());
+        assert_eq!(SpeedCheckMode::parse("tcp"), Ok(("", Tcp(80))));
+        // `tcp:` / `tcp:x` 解析出 Tcp(80)，把无效尾部留给上层整行告警（与 https:x 一致）
+        assert_eq!(SpeedCheckMode::parse("tcp:"), Ok((":", Tcp(80))));
+        assert_eq!(SpeedCheckMode::parse("tcp:x"), Ok((":x", Tcp(80))));
     }
 
     #[test]
@@ -78,6 +87,10 @@ mod tests {
         assert_eq!(
             SpeedCheckModeList::parse("ping,tcp:96"),
             Ok(("", vec![Ping, Tcp(96)].into()))
+        );
+        assert_eq!(
+            SpeedCheckModeList::parse("ping,tcp"),
+            Ok(("", vec![Ping, Tcp(80)].into()))
         );
     }
 

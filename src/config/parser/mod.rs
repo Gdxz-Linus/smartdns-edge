@@ -163,7 +163,7 @@ pub enum ConfigItem {
     LogConsole(bool),
     LogNum(u64),
     LogSize(Byte),
-    LogLevel(Level),
+    LogLevel(LevelFilter),
     LogFile(PathBuf),
     LogFileMode(FileMode),
     LogFilter(String),
@@ -383,7 +383,7 @@ fn parse_line<'a>(input: &'a str) -> IResult<&'a str, ConfigLine<'a>> {
         map(config("log-level"), ConfigItem::LogLevel),
         map(config("log-num"), ConfigItem::LogNum),
         map(config("log-size"), ConfigItem::LogSize),
-        map(config("max-reply-ip-num"), |v| {
+        map(config("max-reply-ip-num"), |v: u64| {
             ConfigItem::MaxReplyIpNum(sanitize_max_reply_ip_num(v))
         }),
         map(config("mdns-lookup"), ConfigItem::MdnsLookup),
@@ -963,5 +963,13 @@ mod tests {
         };
 
         assert_eq!(conf.to_string(), conf_out);
+    }
+
+    /// 编号 39：`max-reply-ip-num` 超过 u8 上限时仍按夹取规则处理，不再整行 unrecognised。
+    #[test]
+    fn test_max_reply_ip_num_wide_value_is_clamped() {
+        let (rest, item) = parse_config("max-reply-ip-num 300").unwrap();
+        assert!(rest.is_empty(), "剩余应为空，实际 {rest:?}");
+        assert_eq!(item, Some(ConfigItem::MaxReplyIpNum(16)));
     }
 }

@@ -723,14 +723,20 @@ impl RuntimeConfig {
     }
 
     /// cache persist file
+    ///
+    /// 编号 31：未写 `cache-file` 时的默认值 = **程序所在目录**下的 `smartdns.cache`
+    /// （本程序是绿色软件；不取进程工作目录，服务方式启动时工作目录不可靠）。
+    /// 取不到进程自身路径时退化为相对名，由 `anchor_path` 归位。
     #[inline]
     pub fn cache_file(&self) -> PathBuf {
-        let f = self
-            .cache
-            .file
-            .to_owned()
-            .unwrap_or_else(|| std::env::temp_dir().join("smartdns.cache"));
-        self.anchor_path(f) // 🌟 套上盾牌！
+        let f = match self.cache.file.as_ref() {
+            Some(e) => e.to_owned(),
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("smartdns.cache")))
+                .unwrap_or_else(|| PathBuf::from("smartdns.cache")),
+        };
+        self.anchor_path(f)
     }
 
     /// prefetch domain
@@ -936,7 +942,7 @@ impl RuntimeConfig {
         self.log_num() > 0
     }
 
-    pub fn log_level(&self) -> Option<crate::log::Level> {
+    pub fn log_level(&self) -> Option<crate::log::LevelFilter> {
         self.log.level
     }
 
@@ -1737,11 +1743,45 @@ impl RuntimeConfigBuilder {
         let whitelist_ip = make_ip_set(&cfg.whitelist_ip);
         let ignore_ip = make_ip_set(&cfg.ignore_ip);
 
-        let ip_alias = cfg.ip_alias.iter().flat_map(|alias| {
-            let to = std::iter::repeat(alias.to.clone());
-            get_ip_set(&alias.ip, &cfg).iter().copied().zip(to)
-        });
-        let ip_alias = Arc::new(IpMap::from_iter(ip_alias));
+        fn resolve_ip_alias_target(target: &IpAliasTarget, cfg: &Config) -> Option<Arc<[IpAddr]>> {
+            match target {
+                IpAliasTarget::List(list) => Some(list.clone()),
+                IpAliasTarget::Set(name) => match cfg.ip_sets.get(name) {
+                    Some(nets) => {
+                        let mut ips = Vec::with_capacity(nets.len());
+                        for net in nets {
+                            if net.prefix_len() == net.max_prefix_len() {
+                                ips.push(net.addr());
+                            } else {
+                                warn!(
+                                    "ip-set `{name}` entry {net} is not a single address (/32 or /128) and cannot be used as an ip-alias target; skipped"
+                                );
+                            }
+                        }
+                        if ips.is_empty() {
+                            None
+                        } else {
+                            Some(ips.into())
+                        }
+                    }
+                    None => {
+                        warn!("unknown ip-set:{name}");
+                        None
+                    }
+                },
+            }
+        }
+
+        let mut ip_alias_entries: Vec<(IpNet, Arc<[IpAddr]>)> = Vec::new();
+        for alias in &cfg.ip_alias {
+            let Some(to) = resolve_ip_alias_target(&alias.to, &cfg) else {
+                continue;
+            };
+            for net in get_ip_set(&alias.ip, &cfg) {
+                ip_alias_entries.push((*net, to.clone()));
+            }
+        }
+        let ip_alias = Arc::new(IpMap::from_iter(ip_alias_entries));
 
         for rule in self.rule_groups.values_mut() {
             if !rule.cnames.is_empty() {
@@ -1972,6 +2012,35 @@ fn derive_conf_dir_from_conf_file(conf_file: &Path) -> Option<PathBuf> {
     }
 
     Some(dir.to_path_buf())
+}
+
+/// 将 `hosts-file` 的值转换为 `glob` 模式。
+///
+/// 反斜杠统一归一为正斜杠；绝对路径保持原样；相对路径优先锚定到 `conf_file`
+/// 的非空父目录，否则回退到 `conf_dir`。没有基准目录时保持相对路径原样，
+/// 不能拼出前导 `/`（`-c smartdns.conf` 时 `Path::parent()` 返回空路径）。
+fn anchor_hosts_file_pattern(
+    file: &str,
+    conf_file: Option<&Path>,
+    conf_dir: Option<&Path>,
+) -> String {
+    let normalized = file.replace('\\', "/");
+    if Path::new(file).is_absolute() {
+        return normalized;
+    }
+
+    let base_dir = conf_file
+        .and_then(|f| f.parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| conf_dir.filter(|dir| !dir.as_os_str().is_empty()));
+
+    match base_dir {
+        Some(dir) => {
+            let dir = dir.to_string_lossy();
+            format!("{}/{normalized}", dir.trim_end_matches('/'))
+        }
+        None => normalized,
+    }
 }
 
 impl RuntimeConfigBuilder {
@@ -2747,19 +2816,13 @@ impl RuntimeConfigBuilder {
                     // 🔐 P2-3：①反斜杠归一为正斜杠（glob crate 把 \ 当转义符，
                     // Windows 路径直接作为 pattern 会匹配不到文件）；②相对模式锚定到
                     // 配置文件所在目录（服务方式启动时 CWD 不可靠，对齐 C 版
-                    // `_config_foreach_file` 的统一锚定行为）。
-                    let normalized = file.as_str().replace('\\', "/");
-                    let anchored = if std::path::Path::new(file.as_str()).is_absolute() {
-                        normalized
-                    } else if let Some(base) = self.conf_file.as_ref() {
-                        let dir = base
-                            .parent()
-                            .map(|d| d.to_string_lossy().trim_end_matches('/').to_string())
-                            .unwrap_or_default();
-                        format!("{dir}/{normalized}")
-                    } else {
-                        normalized
-                    };
+                    // `_config_foreach_file` 的统一锚定行为）；③`-c smartdns.conf` 的
+                    // 空父目录不能拼出 `/hosts.conf`（编号 30）。
+                    let anchored = anchor_hosts_file_pattern(
+                        file.as_str(),
+                        self.conf_file.as_deref(),
+                        self.conf_dir.as_deref(),
+                    );
                     match glob::Pattern::new(&anchored) {
                         Ok(pattern) => self.hosts_file = Some(pattern),
                         Err(err) => warn!(
@@ -5109,11 +5172,9 @@ mod tests {
     #[test]
     fn test_parse_config_speed_check_mode_https_omit_port() {
         let mut cfg = RuntimeConfig::builder();
-        // 修复：原写法是 "tcp,https" 并期望 tcp 省略端口时默认为 80。
-        // 但按设计 tcp 必须显式带端口（见 src/config/parser/speed_mode.rs 的单元测试
-        // 明确断言 `SpeedCheckMode::parse("tcp").is_err()`），只有 https 允许省略（默认 443）。
-        // 因此给 tcp 补上端口；测试名关注的 "https 省略端口" 语义保持不变。
-        cfg.config("speed-check-mode tcp:80,https");
+        // `tcp` 与 `https` 均支持省略端口，默认分别是 80 / 443
+        // （见 src/config/parser/speed_mode.rs 的单元测试）。
+        cfg.config("speed-check-mode tcp,https");
 
         assert_eq!(cfg.speed_check_mode.as_ref().unwrap().len(), 2);
 
@@ -5352,6 +5413,104 @@ mod tests {
         assert_eq!(get_alias("104.16.0.0"), [addr("1.2.3.4"), addr("::5678")]);
         assert_eq!(get_alias("2400:cb00::"), [addr("::1234"), addr("5.6.7.8")]);
         assert_eq!(get_alias("172.64.0.0"), [addr("90AB::CDEF")]);
+    }
+
+    /// 编号 36：顶层 `ip-alias` 与 `ip-rules -ip-alias` 的 `ip-set:` 目标都在
+    /// `build()` 展开；集合里的 /32、/128 单地址生效，宽网段告警并跳过。
+    #[test]
+    fn ip_alias_target_ip_set_expands_single_addresses() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-ip-alias-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = dir.join("alias-targets.txt");
+        std::fs::write(&list, "1.2.3.4/32\n1.2.3.0/24\n2001:db8::1/128\n").unwrap();
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let mut built = None;
+        with_default(&dispatch, || {
+            built = Some(
+                RuntimeConfig::builder()
+                    .with(&format!(
+                        "ip-set -name alias-targets -file \"{}\"",
+                        list.display()
+                    ))
+                    .with("ip-alias 10.0.0.1 ip-set:alias-targets")
+                    .with("ip-rules 5.6.7.0/24 -ip-alias ip-set:alias-targets")
+                    .build()
+                    .unwrap(),
+            );
+        });
+        let cfg = built.unwrap();
+
+        let addr = |s: &str| s.parse::<IpAddr>().unwrap();
+        let expected = [addr("1.2.3.4"), addr("2001:db8::1")];
+
+        assert_eq!(
+            &**cfg
+                .ip_alias
+                .get(&addr("10.0.0.1"))
+                .expect("top-level ip-alias 应生效"),
+            expected.as_slice(),
+            "顶层 ip-alias 应展开为集合里的单地址"
+        );
+        assert_eq!(
+            &**cfg
+                .ip_alias
+                .get(&addr("5.6.7.8"))
+                .expect("ip-rules -ip-alias 应生效"),
+            expected.as_slice(),
+            "ip-rules 的 -ip-alias 应展开为同一批单地址"
+        );
+        assert!(
+            !expected.contains(&addr("1.2.3.0")),
+            "1.2.3.0/24 不是单地址，不得进入别名目标"
+        );
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            warnings.iter().any(|message| {
+                message.contains("alias-targets")
+                    && message.contains("1.2.3.0/24")
+                    && message.contains("cannot be used as an ip-alias target")
+            }),
+            "集合中的宽网段必须告警并点名集合名与网段，实际: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 36：目标 `ip-set:` 未定义时只告警并跳过，不 panic，也不写出空映射。
+    #[test]
+    fn ip_alias_target_unknown_ip_set_is_ignored_without_panic() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let mut built = None;
+        with_default(&dispatch, || {
+            built = Some(
+                RuntimeConfig::builder()
+                    .with("ip-alias 10.0.0.1 ip-set:missing")
+                    .with("ip-rules 5.6.7.8 -ip-alias ip-set:missing")
+                    .build()
+                    .unwrap(),
+            );
+        });
+        let cfg = built.unwrap();
+
+        let addr = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(cfg.ip_alias.get(&addr("10.0.0.1")).is_none());
+        assert!(cfg.ip_alias.get(&addr("5.6.7.8")).is_none());
+
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|message| message.contains("unknown ip-set:missing"))
+                .count(),
+            2,
+            "顶层与 ip-rules 的目标集合未定义时都应告警并跳过，实际: {warnings:?}"
+        );
     }
 
     #[test]
@@ -7513,6 +7672,99 @@ mod rule_group_scope_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 编号 30：`-c smartdns.conf`（相对文件名）时，`hosts-file hosts.conf`
+    /// 不能拼成盘根 `/hosts.conf`；有 `-d` 时应回退到配置目录。
+    #[test]
+    fn hosts_file_relative_conf_name_is_not_rooted() {
+        let mut builder = RuntimeConfig::builder().with_conf_file("smartdns.conf");
+        builder.config("hosts-file hosts.conf");
+        assert_eq!(
+            builder
+                .config
+                .hosts_file
+                .as_ref()
+                .expect("hosts-file should parse")
+                .as_str(),
+            "hosts.conf"
+        );
+
+        let mut builder = RuntimeConfig::builder()
+            .with_conf_dir("/etc/smartdns")
+            .with_conf_file("smartdns.conf");
+        builder.config("hosts-file hosts.conf");
+        assert_eq!(
+            builder
+                .config
+                .hosts_file
+                .as_ref()
+                .expect("hosts-file should parse")
+                .as_str(),
+            "/etc/smartdns/hosts.conf"
+        );
+    }
+
+    /// 编号 30：纯函数覆盖空父目录、正常配置目录、仅 `-d` 回退与绝对路径。
+    #[test]
+    fn test_anchor_hosts_file_pattern() {
+        // `-c smartdns.conf`：`Path::parent()` 是空路径，不能拼出前导 `/`。
+        assert_eq!(
+            anchor_hosts_file_pattern("hosts.conf", Some(Path::new("smartdns.conf")), None),
+            "hosts.conf"
+        );
+        // 绝对配置路径：相对 hosts-file 锚定到配置文件所在目录。
+        assert_eq!(
+            anchor_hosts_file_pattern(
+                "hosts.conf",
+                Some(Path::new("/etc/smartdns/smartdns.conf")),
+                None,
+            ),
+            "/etc/smartdns/hosts.conf"
+        );
+        // 只有 conf_dir：同样锚定，并去掉目录尾部斜杠，避免出现双斜杠。
+        assert_eq!(
+            anchor_hosts_file_pattern("hosts.conf", None, Some(Path::new("/etc/smartdns"))),
+            "/etc/smartdns/hosts.conf"
+        );
+        assert_eq!(
+            anchor_hosts_file_pattern("hosts.conf", None, Some(Path::new("/etc/smartdns/"))),
+            "/etc/smartdns/hosts.conf"
+        );
+        // `-c smartdns.conf -d /etc/smartdns`：空父目录回退到配置目录。
+        assert_eq!(
+            anchor_hosts_file_pattern(
+                "hosts.conf",
+                Some(Path::new("smartdns.conf")),
+                Some(Path::new("/etc/smartdns")),
+            ),
+            "/etc/smartdns/hosts.conf"
+        );
+        // 非空配置文件父目录优先于 conf_dir；反斜杠归一为正斜杠。
+        assert_eq!(
+            anchor_hosts_file_pattern(
+                r"sub\hosts.conf",
+                Some(Path::new("/etc/smartdns/smartdns.conf")),
+                Some(Path::new("/var/other")),
+            ),
+            "/etc/smartdns/sub/hosts.conf"
+        );
+        // 空 conf_dir 也视为没有基准目录。
+        assert_eq!(
+            anchor_hosts_file_pattern("hosts.conf", None, Some(Path::new(""))),
+            "hosts.conf"
+        );
+
+        // Windows 盘符绝对路径保持原样归一（与现有 Windows 专用测试同口径）。
+        #[cfg(windows)]
+        assert_eq!(
+            anchor_hosts_file_pattern(
+                r"C:\Windows\System32\drivers\etc\hosts",
+                Some(Path::new(r"C:\conf\smartdns.conf")),
+                None,
+            ),
+            "C:/Windows/System32/drivers/etc/hosts"
+        );
+    }
+
     /// 🔐 P2-3：Windows 反斜杠路径必须归一为正斜杠——glob crate 把 \ 当转义符，
     /// `C:\smartdns\hosts.conf` 直接作为 pattern 会因转义而永远匹配不到文件。
     /// 归一在消费分支（dns_conf.rs 的 HostsFile 分支）完成，这里从模式字符串层面验证：
@@ -7610,5 +7862,68 @@ mod rule_group_scope_tests {
             .unwrap();
         assert_eq!(cfg.servers().len(), 1);
         assert!(cfg.servers()[0].whitelist_ip);
+    }
+
+    /// 编号 31：未写 `cache-file` 时默认落在程序所在目录，显式绝对路径保持原样。
+    #[test]
+    fn cache_file_default_is_next_to_the_executable() {
+        let cfg = RuntimeConfig::builder().build().unwrap();
+        let cached = cfg.cache_file();
+        let exe = std::env::current_exe().expect("current executable path must be available");
+        let exe_dir = exe
+            .parent()
+            .expect("current executable must have a parent directory");
+
+        assert_eq!(
+            cached.file_name(),
+            Some(std::ffi::OsStr::new("smartdns.cache"))
+        );
+        assert_eq!(
+            cached.parent(),
+            Some(exe_dir),
+            "默认缓存路径必须位于程序所在目录"
+        );
+
+        // 显式绝对路径保持原样（Windows 的 `/tmp/...` 不是绝对路径，这里用 temp_dir
+        // 构造当前平台的绝对路径，避免把平台差异误判成行为回归）。
+        let explicit = std::env::temp_dir().join(format!(
+            "smartdns-cache-explicit-{}.cache",
+            std::process::id()
+        ));
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-cache-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(&conf, "# cache file test\n").unwrap();
+
+        let cfg = RuntimeConfig::builder()
+            .with(&format!("cache-file {}", explicit.display()))
+            .with_conf_file(&conf)
+            .build()
+            .unwrap();
+        assert_eq!(cfg.cache_file(), explicit);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 32：`nameserver /域名/组` 要把组名填进对应上游的 `resolve_group`，
+    /// 供 `DnsClientBuilder` 建立专用 bootstrap resolver 使用。
+    #[test]
+    fn resolve_group_is_filled_for_domain_upstream() {
+        let cfg = RuntimeConfig::builder()
+            .with("server 223.5.5.5 -bootstrap-dns")
+            .with("server 114.114.114.114")
+            .with("server-https https://cloudflare-dns.com/dns-query")
+            .with("nameserver /cloudflare-dns.com/bootstrap")
+            .build()
+            .unwrap();
+
+        let upstream = cfg
+            .servers()
+            .iter()
+            .find(|s| s.server.host().to_string() == "cloudflare-dns.com")
+            .expect("server-https upstream should be present");
+        assert_eq!(upstream.resolve_group.as_deref(), Some("bootstrap"));
     }
 }

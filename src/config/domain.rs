@@ -32,16 +32,16 @@ impl WildcardName {
     pub fn is_match(&self, name: &Name) -> bool {
         match self {
             WildcardName::Default(n) => n.zone_of(name),
-            WildcardName::Suffix(n) => !n.eq_ignore_root_case(name) && n.zone_of(name),
+            WildcardName::Suffix(n) => !n.eq_ignore_root(name) && n.zone_of(name),
             WildcardName::Sub(w, n) => {
-                n.eq_ignore_root_case(&name.base_name())
+                n.eq_ignore_root(&name.base_name())
                     && name
                         .into_iter()
                         .next()
                         .map(|x| w.is_match(x))
                         .unwrap_or(true)
             }
-            WildcardName::Full(n) => n.eq_ignore_root_case(name),
+            WildcardName::Full(n) => n.eq_ignore_root(name),
         }
     }
 
@@ -229,7 +229,7 @@ impl FromStr for Wildcard {
 mod tests {
     use std::str::FromStr;
 
-    use super::WildcardName;
+    use super::{Name, WildcardName};
 
     #[test]
     fn test_wildcard_name_default() {
@@ -276,5 +276,32 @@ mod tests {
         assert!(wildcard_name.is_match(&"example.com".parse().unwrap()));
         assert!(!wildcard_name.is_match(&"a.example.com".parse().unwrap()));
         assert!(!wildcard_name.is_match(&"b.a.example.com".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_wildcard_name_sub_matches_case_insensitively() {
+        let wildcard_name = WildcardName::from_str("*.example.com").unwrap();
+
+        assert!(wildcard_name.is_match(&Name::from_ascii("WWW.EXAMPLE.COM").unwrap()));
+        assert!(wildcard_name.is_match(&Name::from_ascii("www.EXAMPLE.com").unwrap()));
+
+        let pattern_name = WildcardName::from_str("a*b.example.com").unwrap();
+        assert!(pattern_name.is_match(&Name::from_ascii("AWWB.EXAMPLE.COM").unwrap()));
+    }
+
+    #[test]
+    fn test_wildcard_name_suffix_matches_case_insensitively() {
+        let wildcard_name = WildcardName::from_str("+.example.com").unwrap();
+
+        assert!(wildcard_name.is_match(&Name::from_ascii("WWW.EXAMPLE.COM").unwrap()));
+        assert!(!wildcard_name.is_match(&Name::from_ascii("EXAMPLE.COM").unwrap()));
+    }
+
+    #[test]
+    fn test_wildcard_name_full_matches_case_insensitively() {
+        let wildcard_name = WildcardName::from_str("-.example.com").unwrap();
+
+        assert!(wildcard_name.is_match(&Name::from_ascii("EXAMPLE.COM").unwrap()));
+        assert!(!wildcard_name.is_match(&Name::from_ascii("WWW.EXAMPLE.COM").unwrap()));
     }
 }

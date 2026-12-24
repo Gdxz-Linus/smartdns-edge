@@ -378,6 +378,10 @@ where
     #[allow(clippy::unnecessary_wraps)]
     // 🌟 核心优化：直接将 Lookup 插入缓存，无需再构造多余的临时 Message 对象
     fn cname(&self, lookup: Lookup, query: Query) -> Result<Lookup, ProtoError> {
+        // 编号 166：返回给调用方与入缓存的 Lookup 都必须带「调用方的原始查询」，
+        // 而不是 CNAME 链尾的查询（Lookup::query() 的语义是「产生该结果的查询」）。
+        let lookup =
+            Lookup::new_with_deadline(query.clone(), lookup.records.clone(), lookup.valid_until());
         self.cache.insert(query, Ok(lookup.clone()), Instant::now());
         Ok(lookup)
     }
@@ -388,13 +392,21 @@ where
         query: Query,
         records: Result<Vec<Record>, ProtoError>,
     ) -> Result<Lookup, ProtoError> {
-        let rdata = match records {
+        let mut rdata = match records {
             Ok(rdata) => rdata,
             Err(err) => {
                 self.cache.insert(query, Err(err.clone()), Instant::now());
                 return Err(err);
             }
         };
+
+        // 编号 165：首次返回的 Lookup 也要套 positive TTL 上下限（原来只套缓存有效期，不套记录自身 TTL）。
+        let bounds = self.cache.positive_response_ttl_bounds(query.query_type());
+        for record in &mut rdata {
+            let ttl =
+                Duration::from_secs(record.ttl().into()).clamp(*bounds.start(), *bounds.end());
+            record.set_ttl(ttl.as_secs() as u32);
+        }
 
         let now = Instant::now();
         let lookup = records_to_lookup(query.clone(), &rdata, now);
@@ -432,7 +444,6 @@ fn records_to_lookup(query: Query, records: &[Record], now: Instant) -> Lookup {
 mod tests {
     use std::net::*;
     use std::str::FromStr;
-    use std::time::*;
 
     use crate::proto::op::{Message, OpCode, Query};
     use crate::proto::rr::rdata::{NS, SRV};
@@ -546,6 +557,59 @@ mod tests {
             ips.iter().cloned().collect::<Vec<_>>(),
             vec![RData::A(A::new(127, 0, 0, 1))]
         );
+    }
+
+    fn message_with_a_ttl(ttl: u32) -> Result<DnsResponse, ProtoError> {
+        let query = Query::query(Name::root(), RecordType::A);
+        let mut message = Message::response(0, OpCode::Query);
+        message.add_query(query);
+        message.add_answer(Record::from_rdata(
+            Name::root(),
+            ttl,
+            RData::A(A::new(127, 0, 0, 1)),
+        ));
+        Ok(DnsResponse::from_message(message).unwrap())
+    }
+
+    #[test]
+    fn test_first_response_respects_positive_ttl_bounds() {
+        subscribe();
+
+        let query = Query::query(Name::root(), RecordType::A);
+
+        // 上游 TTL 高于 positive_max_ttl：首次返回就必须 clamp 到上限。
+        let mut opts = crate::config::ResolverOpts::default();
+        opts.positive_max_ttl = Some(Duration::from_secs(60));
+        let cache = ResponseCache::new(1, TtlConfig::from_opts(&opts));
+        let client = CachingClient::with_cache(cache, mock(vec![message_with_a_ttl(86400)]), false);
+
+        let before = Instant::now();
+        let lookup = block_on(client.lookup(query.clone(), DnsRequestOptions::default()))
+            .expect("lookup should succeed");
+        let after = Instant::now();
+
+        assert_eq!(lookup.records().len(), 1);
+        assert_eq!(lookup.records()[0].ttl(), 60);
+        let valid_until = lookup.valid_until();
+        assert!(valid_until >= before + Duration::from_secs(60));
+        assert!(valid_until <= after + Duration::from_secs(60));
+
+        // 上游 TTL 低于 positive_min_ttl：首次返回也必须抬到下限。
+        let mut opts = crate::config::ResolverOpts::default();
+        opts.positive_min_ttl = Some(Duration::from_secs(30));
+        let cache = ResponseCache::new(1, TtlConfig::from_opts(&opts));
+        let client = CachingClient::with_cache(cache, mock(vec![message_with_a_ttl(5)]), false);
+
+        let before = Instant::now();
+        let lookup = block_on(client.lookup(query, DnsRequestOptions::default()))
+            .expect("lookup should succeed");
+        let after = Instant::now();
+
+        assert_eq!(lookup.records().len(), 1);
+        assert_eq!(lookup.records()[0].ttl(), 30);
+        let valid_until = lookup.valid_until();
+        assert!(valid_until >= before + Duration::from_secs(30));
+        assert!(valid_until <= after + Duration::from_secs(30));
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -871,6 +935,48 @@ mod tests {
         subscribe();
         cname_ttl_test(1, 2);
         cname_ttl_test(2, 1);
+    }
+
+    #[test]
+    fn test_cname_lookup_preserves_original_query() {
+        subscribe();
+
+        let original_query =
+            Query::query(Name::from_str("www.example.com.").unwrap(), RecordType::A);
+        let actual_name = Name::from_str("actual.example.com.").unwrap();
+
+        let mut actual_message = Message::response(0, OpCode::Query);
+        actual_message.add_query(Query::query(actual_name.clone(), RecordType::A));
+        actual_message.add_answer(Record::from_rdata(
+            actual_name.clone(),
+            86400,
+            RData::A(A::new(127, 0, 0, 1)),
+        ));
+
+        let cache = ResponseCache::new(1, TtlConfig::default());
+        // MockDnsHandle 从末尾弹出：第一次给 CNAME，第二次给链尾的 A。
+        let client = CachingClient::with_cache(
+            cache,
+            mock(vec![
+                Ok(DnsResponse::from_message(actual_message).unwrap()),
+                cname_message(),
+            ]),
+            false,
+        );
+
+        let lookup = block_on(client.lookup(original_query.clone(), DnsRequestOptions::default()))
+            .expect("CNAME 链查询应成功");
+        assert_eq!(lookup.query(), &original_query);
+        assert_ne!(lookup.query().name(), &actual_name);
+        assert_eq!(
+            lookup.iter().cloned().collect::<Vec<_>>(),
+            vec![RData::A(A::new(127, 0, 0, 1))]
+        );
+
+        // 第二次应直接命中缓存，且缓存中的 Lookup 同样保留调用方原始查询。
+        let cached = block_on(client.lookup(original_query.clone(), DnsRequestOptions::default()))
+            .expect("应命中缓存");
+        assert_eq!(cached.query(), &original_query);
     }
 
     #[test]

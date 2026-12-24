@@ -9,6 +9,18 @@ fn ip_list(input: &str) -> IResult<&str, Arc<[IpAddr]>> {
     .parse(input)
 }
 
+/// `-ip-alias` / `ip-alias` 的目标：`ip-set:名字`，或逗号分隔的 IP 列表。
+pub(super) fn ip_alias_target(input: &str) -> IResult<&str, IpAliasTarget> {
+    alt((
+        map(
+            preceded(tag_no_case("ip-set:"), String::parse),
+            IpAliasTarget::Set,
+        ),
+        map(ip_list, IpAliasTarget::List),
+    ))
+    .parse(input)
+}
+
 impl NomParser for IpRules {
     fn parse(input: &str) -> IResult<&str, Self> {
         let (input, _) = preceded(tag_no_case("ip-rules"), space1).parse(input)?;
@@ -32,8 +44,8 @@ impl NomParser for IpRules {
                 "bogus-nxdomain" | "n" => rules.bogus = true,
                 "ignore-ip" | "i" => rules.ignore = true,
                 "ip-alias" | "a" => match v {
-                    Some(value) => match ip_list(value) {
-                        Ok((_, list)) => rules.alias = Some(list),
+                    Some(value) => match ip_alias_target(value) {
+                        Ok((_, target)) => rules.alias = Some(target),
                         Err(err) => crate::log::error!(
                             "invalid `ip-rules ... -ip-alias` value; ignored: {value} ({err:?})"
                         ),
@@ -68,12 +80,12 @@ mod tests {
         assert!(rules.blacklist && rules.bogus && !rules.whitelist && !rules.ignore);
         assert_eq!(
             rules.alias,
-            Some(
+            Some(IpAliasTarget::List(
                 ["9.9.9.9", "8.8.8.8"]
                     .map(|x| x.parse::<IpAddr>().unwrap())
                     .to_vec()
                     .into()
-            )
+            ))
         );
 
         // 命名集合也能当 key（与顶层指令一致）
@@ -84,5 +96,15 @@ mod tests {
         // 值不合法 → 忽略别名但不炸
         let (_, rules) = IpRules::parse("ip-rules 1.1.1.1 -ip-alias 这不是IP").unwrap();
         assert_eq!(rules.alias, None);
+    }
+
+    #[test]
+    fn test_parse_ip_rules_alias_target_ip_set() {
+        let (_, rules) =
+            IpRules::parse("ip-rules 1.2.3.0/24 -ip-alias ip-set:alias-targets").unwrap();
+        assert_eq!(
+            rules.alias,
+            Some(IpAliasTarget::Set("alias-targets".to_string()))
+        );
     }
 }

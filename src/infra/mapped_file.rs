@@ -1298,7 +1298,7 @@ mod tests {
         let dispatch = crate::log::make_dispatch(
             &path,
             true,
-            Some(crate::log::Level::INFO),
+            Some(crate::log::LevelFilter::INFO),
             None,
             1 << 20,
             2,

@@ -43,6 +43,14 @@ impl ResponseCache {
         }
     }
 
+    /// 编号 165：暴露 positive TTL 上下限，供 CachingClient 对首次响应提前 clamp。
+    pub(crate) fn positive_response_ttl_bounds(
+        &self,
+        query_type: RecordType,
+    ) -> RangeInclusive<Duration> {
+        self.ttl_config.positive_response_ttl_bounds(query_type)
+    }
+
     /// Insert a response into the cache.
     pub fn insert(&self, query: Query, result: Result<Lookup, ProtoError>, now: Instant) {
         let ttl = match &result {

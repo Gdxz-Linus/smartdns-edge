@@ -306,7 +306,7 @@ impl fmt::Display for SvcParamKey {
             Self::Ipv6Hint => f.write_str("ipv6hint")?,
             Self::Key(val) => write!(f, "key{val}")?,
             Self::Key65535 => f.write_str("key65535")?,
-            Self::Unknown(val) => write!(f, "unknown{val}")?,
+            Self::Unknown(val) => write!(f, "key{val}")?,
         }
 
         Ok(())
@@ -505,6 +505,10 @@ impl SvcParamValue {
             }
         };
 
+        if !decoder.is_empty() {
+            return Err(ProtoError::from("extra data after SvcParamValue"));
+        }
+
         Ok(value)
     }
 }
@@ -609,9 +613,26 @@ impl<'r> BinDecodable<'r> for Mandatory {
     /// ```
     fn read(decoder: &mut BinDecoder<'r>) -> ProtoResult<Self> {
         let mut keys = Vec::with_capacity(1);
+        let mut last: Option<u16> = None;
 
         while decoder.peek().is_some() {
-            keys.push(SvcParamKey::read(decoder)?);
+            let key = SvcParamKey::read(decoder)?;
+            let num: u16 = key.into();
+
+            if key == SvcParamKey::Mandatory {
+                return Err(ProtoError::from("Mandatory must not list itself"));
+            }
+
+            if let Some(prev) = last {
+                if num <= prev {
+                    return Err(ProtoError::from(
+                        "Mandatory keys must be strictly increasing",
+                    ));
+                }
+            }
+
+            last = Some(num);
+            keys.push(key);
         }
 
         if keys.is_empty() {
@@ -635,9 +656,24 @@ impl BinEncodable for Mandatory {
             return Err(ProtoError::from("Alpn expects at least one value"));
         }
 
-        // TODO: order by key value
+        let mut last: Option<u16> = None;
         for key in self.0.iter() {
-            key.emit(encoder)?
+            let num: u16 = (*key).into();
+
+            if *key == SvcParamKey::Mandatory {
+                return Err(ProtoError::from("Mandatory must not list itself"));
+            }
+
+            if let Some(prev) = last {
+                if num <= prev {
+                    return Err(ProtoError::from(
+                        "Mandatory keys must be strictly increasing",
+                    ));
+                }
+            }
+
+            last = Some(num);
+            key.emit(encoder)?;
         }
 
         Ok(())
@@ -796,7 +832,10 @@ impl<'r> BinDecodable<'r> for Alpn {
         let mut alpns = Vec::with_capacity(1);
 
         while decoder.peek().is_some() {
-            let alpn = decoder.read_character_data()?.unverified(/*will rely on string parser*/);
+            let alpn = decoder
+                .read_character_data()?
+                .verify_unwrap(|id| !id.is_empty() && id.len() <= 255)
+                .map_err(|_| ProtoError::from("Alpn id must be 1..=255 bytes"))?;
             let alpn = String::from_utf8(alpn.to_vec())?;
             alpns.push(alpn);
         }
@@ -978,6 +1017,12 @@ where
 
         while decoder.peek().is_some() {
             ips.push(T::read(decoder)?)
+        }
+
+        if ips.is_empty() {
+            return Err(ProtoError::from(
+                "Ipv4Hint/Ipv6Hint expects at least one address",
+            ));
         }
 
         Ok(Self(ips))
@@ -1248,6 +1293,16 @@ mod tests {
     }
 
     #[test]
+    fn svcb_key_unknown_display_roundtrip() {
+        let key = SvcParamKey::Unknown(100);
+        assert_eq!(key.to_string(), "key100");
+        assert_eq!(
+            "key100".parse::<SvcParamKey>().unwrap(),
+            SvcParamKey::Unknown(100)
+        );
+    }
+
+    #[test]
     fn read_svcb_key_to_u16() {
         assert_eq!(u16::from(SvcParamKey::Mandatory), 0);
         assert_eq!(u16::from(SvcParamKey::Alpn), 1);
@@ -1373,5 +1428,80 @@ mod tests {
         .unwrap();
 
         assert_eq!(svcb, decoded);
+    }
+
+    #[test]
+    fn mandatory_read_rejects_out_of_order_duplicate_and_self() {
+        let out_of_order = [0x00, 0x03, 0x00, 0x01];
+        assert!(Mandatory::read(&mut BinDecoder::new(&out_of_order)).is_err());
+
+        let duplicate = [0x00, 0x01, 0x00, 0x01];
+        assert!(Mandatory::read(&mut BinDecoder::new(&duplicate)).is_err());
+
+        let self_listed = [0x00, 0x00];
+        assert!(Mandatory::read(&mut BinDecoder::new(&self_listed)).is_err());
+    }
+
+    #[test]
+    fn mandatory_read_accepts_strictly_increasing_keys() {
+        let increasing = [0x00, 0x01, 0x00, 0x03];
+        assert_eq!(
+            Mandatory::read(&mut BinDecoder::new(&increasing)).unwrap(),
+            Mandatory(vec![SvcParamKey::Alpn, SvcParamKey::Port])
+        );
+    }
+
+    #[test]
+    fn mandatory_emit_rejects_out_of_order_and_self_listed() {
+        let out_of_order = Mandatory(vec![SvcParamKey::Port, SvcParamKey::Alpn]);
+        let mut buf = Vec::new();
+        let mut encoder = BinEncoder::new(&mut buf);
+        assert!(out_of_order.emit(&mut encoder).is_err());
+
+        let self_listed = Mandatory(vec![SvcParamKey::Mandatory]);
+        let mut buf = Vec::new();
+        let mut encoder = BinEncoder::new(&mut buf);
+        assert!(self_listed.emit(&mut encoder).is_err());
+
+        let increasing = Mandatory(vec![SvcParamKey::Alpn, SvcParamKey::Port]);
+        let mut buf = Vec::new();
+        let mut encoder = BinEncoder::new(&mut buf);
+        assert!(increasing.emit(&mut encoder).is_ok());
+    }
+
+    #[test]
+    fn alpn_read_rejects_empty_id_accepts_valid_id() {
+        let empty = [0x00];
+        assert!(Alpn::read(&mut BinDecoder::new(&empty)).is_err());
+
+        let valid = [0x02, b'h', b'2'];
+        assert_eq!(
+            Alpn::read(&mut BinDecoder::new(&valid)).unwrap(),
+            Alpn(vec!["h2".to_string()])
+        );
+    }
+
+    #[test]
+    fn ip_hint_read_rejects_empty_accepts_address() {
+        let empty: [u8; 0] = [];
+        assert!(IpHint::<A>::read(&mut BinDecoder::new(&empty)).is_err());
+
+        let ipv4 = [127, 0, 0, 1];
+        assert_eq!(
+            IpHint::<A>::read(&mut BinDecoder::new(&ipv4)).unwrap(),
+            IpHint(vec![A::new(127, 0, 0, 1)])
+        );
+    }
+
+    #[test]
+    fn svc_param_value_read_rejects_extra_bytes_for_port() {
+        let extra = [0x00, 0x03, 0x00, 0x35, 0x00];
+        assert!(SvcParamValue::read(SvcParamKey::Port, &mut BinDecoder::new(&extra)).is_err());
+
+        let valid = [0x00, 0x02, 0x00, 0x35];
+        assert_eq!(
+            SvcParamValue::read(SvcParamKey::Port, &mut BinDecoder::new(&valid)).unwrap(),
+            SvcParamValue::Port(53)
+        );
     }
 }
