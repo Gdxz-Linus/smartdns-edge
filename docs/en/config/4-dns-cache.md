@@ -16,7 +16,7 @@ cache-size 32768
 cache-persist yes
 
 # Specify the file path for persistent cache storage
-cache-file /var/cache/smartdns.cache
+cache-file ./smartdns.cache
 
 # Set periodic save interval (in seconds). 86400 means saving every 24 hours. 0 disables periodic saving.
 cache-checkpoint-time 86400

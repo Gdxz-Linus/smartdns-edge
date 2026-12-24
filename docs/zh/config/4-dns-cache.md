@@ -16,7 +16,7 @@ cache-size 32768
 cache-persist yes
 
 # 指定持久化缓存文件的存储路径
-cache-file /var/cache/smartdns.cache
+cache-file ./smartdns.cache
 
 # 设置定时保存周期（秒）。86400 为 24 小时定期保存一次，0 为禁用周期保存
 cache-checkpoint-time 86400
