@@ -486,7 +486,7 @@ impl SvcParamValue {
             // should always be empty
             SvcParamKey::NoDefaultAlpn => {
                 if len > 0 {
-                    return Err(ProtoError::from("Alpn expects at least one value"));
+                    return Err(ProtoError::from("NoDefaultAlpn must not have a value"));
                 }
 
                 Self::NoDefaultAlpn
@@ -556,6 +556,23 @@ impl fmt::Display for SvcParamValue {
 
         Ok(())
     }
+}
+
+fn write_char_string_escaped(
+    f: &mut fmt::Formatter<'_>,
+    s: &str,
+    in_quotes: bool,
+) -> Result<(), fmt::Error> {
+    for ch in s.chars() {
+        match ch {
+            '\\' => f.write_str("\\\\")?,
+            ',' if !in_quotes => f.write_str("\\,")?,
+            '"' if in_quotes => f.write_str("\\\"")?,
+            _ => fmt::Write::write_char(f, ch)?,
+        }
+    }
+
+    Ok(())
 }
 
 ///  [RFC 9460 SVCB and HTTPS Resource Records, Nov 2023](https://datatracker.ietf.org/doc/html/rfc9460#section-8)
@@ -697,9 +714,11 @@ impl fmt::Display for Mandatory {
     ///
     ///    ipv6hint=... key65333=ex1 key65444=ex2 mandatory=key65444,ipv6hint
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        for key in self.0.iter() {
-            // TODO: confirm in the RFC that trailing commas are ok
-            write!(f, "{key},")?;
+        for (index, key) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{key}")?;
         }
 
         Ok(())
@@ -871,9 +890,11 @@ impl fmt::Display for Alpn {
     ///   The presentation value SHALL be a comma-separated list
     ///   (Appendix A.1) of one or more "alpn-id"s.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        for alpn in self.0.iter() {
-            // TODO: confirm in the RFC that trailing commas are ok
-            write!(f, "{alpn},")?;
+        for (index, alpn) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write_char_string_escaped(f, alpn, false)?;
         }
 
         Ok(())
@@ -1056,8 +1077,11 @@ where
     ///   in standard textual format [RFC 5952](https://tools.ietf.org/html/rfc5952).  To enable simpler parsing,
     ///   this SvcParamValue MUST NOT contain escape sequences.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        for ip in self.0.iter() {
-            write!(f, "{ip},")?;
+        for (index, ip) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{ip}")?;
         }
 
         Ok(())
@@ -1107,10 +1131,10 @@ impl BinEncodable for Unknown {
 
 impl fmt::Display for Unknown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        // TODO: this needs to be properly encoded
-        write!(f, "\"{}\",", String::from_utf8_lossy(&self.0))?;
-
-        Ok(())
+        let value = String::from_utf8_lossy(&self.0);
+        f.write_str("\"")?;
+        write_char_string_escaped(f, &value, true)?;
+        f.write_str("\"")
     }
 }
 
@@ -1194,6 +1218,12 @@ impl RecordDataDecodable<'_> for SVCB {
                 .checked_sub(decoder.index() - start_index)
                 .map_err(|len| format!("Bad length for RDATA of SVCB: {len}"))?
                 .unverified(); // valid len
+        }
+
+        if remainder_len != 0 {
+            return Err(ProtoError::from(format!(
+                "SVCB RDATA has {remainder_len} trailing byte(s) that cannot form a SvcParam"
+            )));
         }
 
         Ok(Self {
@@ -1502,6 +1532,93 @@ mod tests {
         assert_eq!(
             SvcParamValue::read(SvcParamKey::Port, &mut BinDecoder::new(&valid)).unwrap(),
             SvcParamValue::Port(53)
+        );
+    }
+
+    #[test]
+    fn no_default_alpn_rejects_non_empty_value() {
+        let invalid = [0x00, 0x01, 0x00];
+        let err = SvcParamValue::read(SvcParamKey::NoDefaultAlpn, &mut BinDecoder::new(&invalid))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NoDefaultAlpn"),
+            "unexpected error: {err}"
+        );
+
+        let empty = [0x00, 0x00];
+        assert_eq!(
+            SvcParamValue::read(SvcParamKey::NoDefaultAlpn, &mut BinDecoder::new(&empty)).unwrap(),
+            SvcParamValue::NoDefaultAlpn
+        );
+    }
+
+    #[test]
+    fn svcb_read_data_rejects_trailing_partial_svc_param() {
+        let valid = SVCB::new(1, Name::root(), vec![]);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = BinEncoder::new(&mut bytes);
+            valid.emit(&mut encoder).unwrap();
+        }
+
+        let mut decoder = BinDecoder::new(&bytes);
+        let decoded = SVCB::read_data(&mut decoder, Restrict::new(bytes.len() as u16)).unwrap();
+        assert_eq!(decoded, valid);
+
+        for trailing in 1..=3usize {
+            let mut rdata = bytes.clone();
+            rdata.resize(bytes.len() + trailing, 0);
+            let mut decoder = BinDecoder::new(&rdata);
+            let err = SVCB::read_data(&mut decoder, Restrict::new(rdata.len() as u16))
+                .expect_err("trailing bytes must be rejected");
+            assert!(
+                err.to_string().contains("trailing byte(s)"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn svcb_display_lists_have_no_trailing_commas() {
+        assert_eq!(
+            Mandatory(vec![SvcParamKey::Ipv4Hint, SvcParamKey::Alpn]).to_string(),
+            "ipv4hint,alpn"
+        );
+        assert_eq!(
+            IpHint(vec![A::new(192, 0, 2, 1), A::new(192, 0, 2, 2)]).to_string(),
+            "192.0.2.1,192.0.2.2"
+        );
+        assert_eq!(
+            Alpn(vec!["h2".to_string(), "h3-19".to_string()]).to_string(),
+            "h2,h3-19"
+        );
+        assert_eq!(Alpn(vec!["h2".to_string()]).to_string(), "h2");
+    }
+
+    #[test]
+    fn svcb_display_escapes_character_strings() {
+        assert_eq!(
+            Alpn(vec![r#"f\\oo,bar"#.to_string(), "h2".to_string()]).to_string(),
+            r#"f\\\\oo\,bar,h2"#
+        );
+        assert_eq!(Unknown(b"a\"b\\c,d".to_vec()).to_string(), r#""a\"b\\c,d""#);
+        assert_eq!(
+            SVCB::new(
+                1,
+                Name::root(),
+                vec![
+                    (
+                        SvcParamKey::Alpn,
+                        SvcParamValue::Alpn(Alpn(vec!["h2".to_string(), "h3".to_string()])),
+                    ),
+                    (
+                        SvcParamKey::Ipv4Hint,
+                        SvcParamValue::Ipv4Hint(IpHint(vec![A::new(192, 0, 2, 1)])),
+                    ),
+                ],
+            )
+            .to_string(),
+            "1 . alpn=h2,h3 ipv4hint=192.0.2.1"
         );
     }
 }

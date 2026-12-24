@@ -189,13 +189,22 @@ impl DnsContext {
     // 而不是"新加一层"。调用方（`dns_mw_ns.rs` / `dns_mw_dualstack.rs`）保持
     // 原来的 `域名规则 → 本函数` 形状，中间那档由本函数负责。
 
-    /// `rr-ttl` 的生效值（域名规则 > 组级 > 全局）
+    /// `rr-ttl` 的生效值（组级 > 全局）。
     ///
-    /// 注意**不含**域名规则级 —— 那一级由调用方通过 `domain_rule.get(...)` 先取，
-    /// 与既有写法保持一致（`dns_mw_addr.rs` / `dns_mw_ns.rs` 都是这个形状）。
+    /// 注意**不含**域名规则级；需要完整三层取值链时使用 [`Self::effective_rr_ttl()`]。
     #[inline]
     pub fn rr_ttl(&self) -> Option<u64> {
         self.cfg.rr_ttl_in_group(self.effective_rule_group())
+    }
+
+    /// `rr-ttl` 的**完整生效值**：域名规则 > 组级 > 全局。
+    ///
+    /// 与 [`rr_ttl()`](Self::rr_ttl) 的区别：那个只到组级（域名规则级由调用方先取）。
+    /// ns / addr / ipset 三处原本各写了一遍 `.domain_rule.get(|r| r.rr_ttl).or_else(|| ctx.rr_ttl())`，
+    /// 统一到这里（编号 88）。
+    #[inline]
+    pub fn effective_rr_ttl(&self) -> Option<u64> {
+        self.domain_rule.get(|r| r.rr_ttl).or_else(|| self.rr_ttl())
     }
 
     /// `response-mode` 的生效值（域名规则 > 组级 > 全局）
@@ -721,6 +730,19 @@ mod request {
                     (message, src_addr, protocol)
                 }
             };
+
+            // 编号 89：QDCOUNT 必须恰好为 1。原实现 `queries().first().cloned().unwrap_or_default()`
+            // 让 QDCOUNT=0 退化成「根域 A」继续解析、QDCOUNT>1 只取第一条，都不回 FORMERR。
+            if message.queries().len() != 1 {
+                return Err(super::ProtoErrorKind::FormError {
+                    header: *message.header(),
+                    error: Box::new(ProtoError::from(format!(
+                        "malformed DNS request: QDCOUNT={}, expected 1",
+                        message.queries().len()
+                    ))),
+                }
+                .into());
+            }
 
             Ok(DnsRequest::new(message, src_addr, protocol)
                 .with_forwarded_client(grouping.map(|sa| sa.ip())))
@@ -1586,6 +1608,84 @@ mod no_cache_wiring_tests {
 }
 
 #[cfg(test)]
+mod effective_rr_ttl_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn effective_rr_ttl_follows_domain_group_global_chain() {
+        let cfg = std::sync::Arc::new(
+            RuntimeConfig::builder()
+                .with("server 8.8.8.8")
+                .with("rr-ttl 10")
+                .with("domain-rules /rule.test/ -rr-ttl 30")
+                .with("group-begin office")
+                .with("rr-ttl 20")
+                .with("group-end")
+                .build()
+                .unwrap(),
+        );
+
+        let rule_name = Name::from_str("rule.test").unwrap();
+        let default_rule_ctx = DnsContext::new(&rule_name, cfg.clone(), ServerOpts::default());
+        assert_eq!(
+            default_rule_ctx.effective_rr_ttl(),
+            Some(30),
+            "域名规则级必须压过组级/全局"
+        );
+
+        let office_rule_ctx = DnsContext::new(
+            &rule_name,
+            cfg.clone(),
+            ServerOpts {
+                rule_group: Some("office".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            office_rule_ctx.effective_rr_ttl(),
+            Some(30),
+            "域名规则级也必须压过组级"
+        );
+
+        let other_name = Name::from_str("group.test").unwrap();
+        let office_ctx = DnsContext::new(
+            &other_name,
+            cfg.clone(),
+            ServerOpts {
+                rule_group: Some("office".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            office_ctx.effective_rr_ttl(),
+            Some(20),
+            "未命中域名规则时，组级必须压过全局"
+        );
+
+        let default_ctx = DnsContext::new(&other_name, cfg.clone(), ServerOpts::default());
+        assert_eq!(
+            default_ctx.effective_rr_ttl(),
+            Some(10),
+            "域名规则与组级都未命中时必须回落全局"
+        );
+
+        let empty_cfg = std::sync::Arc::new(
+            RuntimeConfig::builder()
+                .with("server 8.8.8.8")
+                .build()
+                .unwrap(),
+        );
+        let empty_ctx = DnsContext::new(&other_name, empty_cfg, ServerOpts::default());
+        assert_eq!(
+            empty_ctx.effective_rr_ttl(),
+            None,
+            "三层都未配置时保持 None"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{DnsRequest, SerialMessage};
     use crate::libdns::Protocol;
@@ -1621,5 +1721,47 @@ mod tests {
         let sm2 = SerialMessage::binary(wire2, "127.0.0.1:53".parse().unwrap(), Protocol::Udp);
         let r2: Result<DnsRequest, _> = sm2.try_into();
         assert!(r2.is_ok(), "正常入站请求必须解析成功");
+    }
+
+    fn message_with_queries(count: usize) -> Message {
+        let mut msg = Message::query();
+        for i in 0..count {
+            msg.add_query(Query::query(
+                Name::from_ascii(format!("q{i}.test.")).unwrap(),
+                RecordType::A,
+            ));
+        }
+        msg
+    }
+
+    #[test]
+    fn inbound_request_requires_exactly_one_question() {
+        let addr = "127.0.0.1:53".parse().unwrap();
+
+        for count in [0usize, 2usize] {
+            let msg = message_with_queries(count);
+            let raw = SerialMessage::raw(msg.clone(), addr, Protocol::Udp);
+            let binary = SerialMessage::binary(msg.to_vec().unwrap(), addr, Protocol::Udp);
+            for sm in [raw, binary] {
+                let err = DnsRequest::try_from(sm).expect_err("QDCOUNT != 1 的入站请求必须被拒绝");
+                let kind = err.kind();
+                let (header, inner) = kind
+                    .as_form_error()
+                    .unwrap_or_else(|| panic!("应为 FormError，实际 {kind:?}"));
+                assert_eq!(header.id(), msg.id(), "FormError 必须带上原请求头");
+                assert!(
+                    inner.to_string().contains("QDCOUNT"),
+                    "错误信息必须指出 QDCOUNT，实际: {inner}"
+                );
+            }
+        }
+
+        let msg = message_with_queries(1);
+        let raw = SerialMessage::raw(msg.clone(), addr, Protocol::Udp);
+        let binary = SerialMessage::binary(msg.to_vec().unwrap(), addr, Protocol::Udp);
+        for sm in [raw, binary] {
+            let req = DnsRequest::try_from(sm).expect("QDCOUNT=1 的正常请求必须成功");
+            assert_eq!(req.queries().len(), 1);
+        }
     }
 }

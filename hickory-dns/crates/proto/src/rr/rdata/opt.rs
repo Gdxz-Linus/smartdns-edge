@@ -239,6 +239,19 @@ impl BinEncodable for OPT {
     fn emit(&self, encoder: &mut BinEncoder<'_>) -> ProtoResult<()> {
         let mut encoder = encoder.with_rdata_behavior(RDataEncoding::Other);
         for (edns_code, edns_option) in self.as_ref().iter() {
+            let payload_len = match edns_option {
+                EdnsOption::Unknown(_, data) => data.len(),
+                EdnsOption::NSID(payload) => payload.as_ref().len(),
+                EdnsOption::Subnet(subnet) => subnet.len() as usize,
+                #[cfg(feature = "__dnssec")]
+                EdnsOption::DAU(algorithms) => algorithms.len() as usize,
+            };
+            if payload_len > u16::MAX as usize {
+                return Err(ProtoError::from(format!(
+                    "EDNS option {edns_code:?} payload too large: {payload_len} bytes (max {})",
+                    u16::MAX
+                )));
+            }
             encoder.emit_u16(u16::from(*edns_code))?;
             encoder.emit_u16(edns_option.len())?;
             edns_option.emit(&mut encoder)?
@@ -480,7 +493,7 @@ impl EdnsOption {
             EdnsOption::DAU(algorithms) => algorithms.len(),
             EdnsOption::Subnet(subnet) => subnet.len(),
             EdnsOption::NSID(payload) => payload.as_ref().len() as u16, // cast safety: NSIDPayload size is constrained.
-            EdnsOption::Unknown(_, data) => data.len() as u16,          // TODO: should we verify?
+            EdnsOption::Unknown(_, data) => u16::try_from(data.len()).unwrap_or(u16::MAX),
         }
     }
 
@@ -757,7 +770,14 @@ impl<'a> TryFrom<&'a [u8]> for ClientSubnet {
 
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
         let mut decoder = BinDecoder::new(value);
-        Self::read(&mut decoder)
+        let subnet = Self::read(&mut decoder)?;
+        if !decoder.is_empty() {
+            return Err(ProtoError::from(format!(
+                "ClientSubnet has {} trailing byte(s)",
+                decoder.len()
+            )));
+        }
+        Ok(subnet)
     }
 }
 
@@ -817,6 +837,8 @@ impl AsRef<[u8]> for NSIDPayload {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::dbg_macro, clippy::print_stdout)]
+
+    use alloc::string::ToString;
 
     #[cfg(feature = "std")]
     use std::println;
@@ -962,5 +984,40 @@ mod tests {
 
         let payload_out = EdnsOption::try_from((EdnsCode::NSID, buf.as_ref())).unwrap();
         assert_eq!(payload_in, payload_out);
+    }
+
+    #[test]
+    fn test_client_subnet_try_from_rejects_trailing_bytes() {
+        let bytes = [0x00, 0x01, 0x18, 0x00, 0xac, 0x01, 0x01];
+        let subnet = ClientSubnet::try_from(bytes.as_slice()).unwrap();
+        assert_eq!(subnet, "172.1.1.0/24".parse().unwrap());
+
+        let mut with_trailing = bytes.to_vec();
+        with_trailing.push(0x00);
+        let err = ClientSubnet::try_from(with_trailing.as_slice()).unwrap_err();
+        assert!(
+            err.to_string().contains("trailing byte(s)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_edns_option_len_saturates_and_emit_rejects_oversized_payload() {
+        let max_len = EdnsOption::Unknown(65000, vec![0xAA; u16::MAX as usize]).len();
+        assert_eq!(max_len, u16::MAX);
+
+        let oversized_option = EdnsOption::Unknown(65000, vec![0xAA; u16::MAX as usize + 1]);
+        assert_eq!(oversized_option.len(), u16::MAX);
+        let oversized_opt = OPT::new(vec![(EdnsCode::Unknown(65000), oversized_option)]);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = BinEncoder::new(&mut bytes);
+            let err = oversized_opt.emit(&mut encoder).unwrap_err();
+            assert!(
+                err.to_string().contains("payload too large"),
+                "unexpected error: {err}"
+            );
+        }
+        assert!(bytes.is_empty());
     }
 }

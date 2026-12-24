@@ -37,21 +37,44 @@ pub fn read_system_conf() -> Result<(ResolverConfig, ResolverOpts), ProtoError> 
         name_servers.push(NameServerConfig::udp_and_tcp(ip));
     }
 
-    let search_list = get_search_list()
-        .map_err(|e| format!("ipconfig::get_search_list() failed: {e}"))?
-        .iter()
-        .map(|x| Name::from_str(x))
-        .collect::<Result<Vec<_>, _>>()?;
+    let search_list = parse_search_list(
+        &get_search_list().map_err(|e| format!("ipconfig::get_search_list() failed: {e}"))?,
+    );
 
-    let domain = match get_domain().map_err(|e| format!("ipconfig::get_domain() failed: {e}"))? {
-        Some(domain) => Name::from_str(&domain)?,
-        None => Name::root(),
-    };
+    let domain = get_domain().map_err(|e| format!("ipconfig::get_domain() failed: {e}"))?;
+    let domain = parse_domain(domain.as_deref());
 
     Ok((
         ResolverConfig::from_parts(Some(domain), search_list, name_servers),
         ResolverOpts::default(),
     ))
+}
+
+// 编号 177：单个搜索后缀/主域无效时只跳过该项，不能让一项坏数据导致整份系统 DNS 配置读取失败。
+fn parse_search_list(items: &[String]) -> Vec<Name> {
+    items
+        .iter()
+        .filter_map(|item| match Name::from_str(item) {
+            Ok(name) => Some(name),
+            Err(err) => {
+                tracing::warn!("skipping invalid Windows search suffix {item:?}: {err}");
+                None
+            }
+        })
+        .collect()
+}
+
+fn parse_domain(domain: Option<&str>) -> Name {
+    match domain {
+        Some(domain) => match Name::from_str(domain) {
+            Ok(name) => name,
+            Err(err) => {
+                tracing::warn!("skipping invalid Windows domain {domain:?}: {err}");
+                Name::root()
+            }
+        },
+        None => Name::root(),
+    }
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-ipv6-dns-discovery-07
@@ -61,3 +84,35 @@ const FORBIDDEN_ADDRS: [Ipv6Addr; 3] = [
     Ipv6Addr::new(0xfec0, 0, 0, 0xffff, 0, 0, 0, 2), // fec0:0:0:ffff::2
     Ipv6Addr::new(0xfec0, 0, 0, 0xffff, 0, 0, 0, 3), // fec0:0:0:ffff::3
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_search_list_skips_invalid_item() {
+        let items = vec![
+            "corp.example".to_string(),
+            "invalid suffix".to_string(),
+            "dev.example.".to_string(),
+        ];
+        let parsed = parse_search_list(&items);
+        assert_eq!(
+            parsed,
+            vec![
+                Name::from_ascii("corp.example").unwrap(),
+                Name::from_ascii("dev.example.").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_domain_falls_back_to_root_on_invalid_item() {
+        assert_eq!(
+            parse_domain(Some("corp.example")),
+            Name::from_ascii("corp.example").unwrap()
+        );
+        assert_eq!(parse_domain(Some("invalid domain")), Name::root());
+        assert_eq!(parse_domain(None), Name::root());
+    }
+}

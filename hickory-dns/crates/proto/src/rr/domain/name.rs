@@ -668,6 +668,14 @@ impl Name {
             }
         }
 
+        // 编号 179：循环结束时必须已经回到 Label 状态；停在 Escape1/2/3 说明末尾是未终结的转义序列
+        // （原实现直接忽略——`foo\` 会静默变成 `foo`）。
+        if !matches!(state, ParseState::Label) {
+            return Err(ProtoError::from(
+                "unterminated escape sequence in domain name",
+            ));
+        }
+
         if !label.is_empty() {
             let chunk = if escaped {
                 Label::from_raw_bytes(&label)?
@@ -829,12 +837,19 @@ impl Name {
         match &core::str::from_utf8(second)?.to_ascii_lowercase()[..] {
             "in-addr" => {
                 let mut octets: [u8; 4] = [0; 4];
+                let mut found = 0usize;
                 for octet in octets.iter_mut() {
                     match iter.next() {
                         Some(label) => *octet = core::str::from_utf8(label)?.parse()?,
                         None => break,
                     }
+                    found += 1;
                     prefix_len += 8;
+                }
+                if found == 0 {
+                    // 编号 185：裸 `in-addr.arpa.` 没有任何地址标签，不是合法反向名；
+                    // 不能返回 `0.0.0.0/0`（调用方会把它当私网 -> 本地 NXDOMAIN+SOA）。
+                    return Err("in-addr.arpa. without address labels".into());
                 }
                 if iter.next().is_some() {
                     return Err("unrecognized in-addr.arpa.".into());
@@ -858,6 +873,10 @@ impl Name {
                         }
                         None => break,
                     }
+                }
+                if prefix_len == 0 {
+                    // 编号 185：裸 `ip6.arpa.` 同理，没有任何地址标签时拒绝。
+                    return Err("ip6.arpa. without address labels".into());
                 }
                 if iter.next().is_some() {
                     return Err("unrecognized ip6.arpa.".into());
@@ -2118,6 +2137,33 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_arpa_name_rejects_bare_arpa() {
+        for bare in ["in-addr.arpa.", "ip6.arpa."] {
+            let name = Name::from_ascii(bare).unwrap();
+            let err = name.parse_arpa_name().expect_err("裸 arpa 名必须报错");
+            assert!(
+                err.to_string().contains("without address labels"),
+                "{bare} 的错误信息应说明缺少地址标签，实际为：{err}"
+            );
+        }
+
+        assert_eq!(
+            Name::from_ascii("168.192.in-addr.arpa.")
+                .unwrap()
+                .parse_arpa_name()
+                .unwrap(),
+            IpNet::V4(Ipv4Net::new("192.168.0.0".parse().unwrap(), 16).unwrap())
+        );
+        assert_eq!(
+            Name::from_ascii("8.B.D.0.1.0.0.2.ip6.arpa.")
+                .unwrap()
+                .parse_arpa_name()
+                .unwrap(),
+            IpNet::V6(Ipv6Net::new("2001:db8::".parse().unwrap(), 32).unwrap())
+        );
+    }
+
+    #[test]
     fn test_prepend_label() {
         for name in ["foo.com", "foo.com."] {
             let name = Name::from_ascii(name).unwrap();
@@ -2464,6 +2510,29 @@ mod tests {
 
         let name = Name::from_utf8(".").unwrap();
         assert!(name.is_fqdn());
+    }
+
+    #[test]
+    fn test_unterminated_escape_is_rejected() {
+        for input in ["foo\\", "foo\\1", "foo\\12"] {
+            assert!(
+                Name::from_utf8(input).is_err(),
+                "{input:?} 的末尾转义未终结，from_utf8 必须报错"
+            );
+            assert!(
+                Name::from_ascii(input).is_err(),
+                "{input:?} 的末尾转义未终结，from_ascii 必须报错"
+            );
+            assert!(
+                input.parse::<Name>().is_err(),
+                "{input:?} 的末尾转义未终结，FromStr 必须报错"
+            );
+        }
+
+        // 合法转义与空串保持既有行为（空串不拦）。
+        assert!(Name::from_utf8("test\\.").is_ok());
+        assert!(Name::from_utf8("").is_ok());
+        assert!(Name::from_utf8("foo\\123").is_ok());
     }
 
     #[test]

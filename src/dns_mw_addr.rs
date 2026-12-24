@@ -21,13 +21,9 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for AddressMiddle
             let local_ttl = ctx.local_ttl() as u32;
 
             // 🌟 提取 rr-ttl 和 rr-ttl-min，为合成否定缓存 (SOA 拦截) 提供规范的兜底寿命
-            // 📌 乙类：`ctx.rr_ttl()` / `ctx.rr_ttl_min()` 内部已是"组级 > 全局"，
-            // 域名规则级由这里的 `.get(...)` 负责 —— 合起来即"域名规则 > 组级 > 全局"。
-            let rr_ttl = ctx
-                .domain_rule
-                .get(|r| r.rr_ttl)
-                .map(|i| i as u32)
-                .or_else(|| ctx.rr_ttl().map(|i| i as u32));
+            // 📌 乙类：`ctx.effective_rr_ttl()` 已含"域名规则 > 组级 > 全局"；
+            // `ctx.rr_ttl_min()` 只到组级，域名规则级由这里的 `.get(...)` 负责。
+            let rr_ttl = ctx.effective_rr_ttl().map(|i| i as u32);
             let rr_ttl_min = ctx
                 .domain_rule
                 .get(|r| r.rr_ttl_min)

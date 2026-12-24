@@ -52,6 +52,8 @@ fn home_dir() -> Option<String> {
 
 /// 纯函数形式，便于单测（不依赖运行测试的机器上真的存在哪些环境变量）。
 fn shorten_with_home(path: &str, home: Option<&str>) -> String {
+    // 编号 100：Windows `canonicalize` 会带 `\\?\` 长路径前缀，带着它 `starts_with(home)` 永远比不中。
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     let Some(home) = home else {
         return path.to_string();
     };
@@ -91,6 +93,11 @@ mod tests {
         );
         // 就是主目录本身
         assert_eq!(shorten_with_home("/home/tester", Some("/home/tester")), "~");
+        // Windows canonicalize 返回的 `\\?\` 长路径前缀必须先剥掉（编号 100）
+        assert_eq!(
+            shorten_with_home(r"\\?\C:\Users\tester\smartdns", Some(r"C:\Users\tester")),
+            "~/smartdns"
+        );
     }
 
     #[test]

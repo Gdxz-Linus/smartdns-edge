@@ -25,10 +25,16 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use h3_util::{executor::SharedExec, server_body::H3IncomingServer};
 use hyper::{Request, Response, body::Body, rt::Executor};
+use tokio::sync::Notify;
 
 /// 🔐 本地改动：接受 QUIC 连接的抽象。
 ///
@@ -55,6 +61,56 @@ pub trait PeerAcceptor {
     ) -> impl Future<Output = Result<Option<(Self::CONN, Option<SocketAddr>)>, h3_util::Error>> + Send;
 }
 
+/// 关停时等待在途连接/请求结束的上限，与 `app.rs` 的 `shutdown_timeout` 对齐。
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 计数守卫：用于活跃连接数和单连接在途请求数。
+///
+/// 任务正常结束、出错、被取消或 panic 时由 `Drop` 归还计数并唤醒计数等待方。
+struct ActiveCountGuard {
+    count: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ActiveCountGuard {
+    fn new(count: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self { count, notify }
+    }
+}
+
+impl Drop for ActiveCountGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+/// 等待计数归零（带超时）。返回 `true` 表示已归零，`false` 表示超时。
+///
+/// 先 `enable()` 登记 `Notify` 等待器、再检查 `count`，避免「查完计数、登记等待器」
+/// 之间计数刚好归零并调用 `notify_waiters()` 导致通知丢失。
+async fn wait_for_count_zero(count: &AtomicUsize, notify: &Notify, timeout: Duration) -> bool {
+    // 关停时没有待收尾项：立即返回，绝不能等满超时。
+    if count.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
+
+    let wait = async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if count.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    };
+
+    tokio::time::timeout(timeout, wait).await.is_ok()
+}
+
 /// Accept each connection from acceptor, then for each connection
 /// accept each request. Spawn a task to handle each request.
 async fn serve_inner<AC, F>(
@@ -71,6 +127,14 @@ where
 
     let h_svc = hyper_util::service::TowerToHyperService::new(svc);
 
+    // 编号 142：关停时不仅要退出 accept 循环，还要让已建立的连接停止接新流并等它们结束
+    // （其它五条监听都是这个行为，app.rs 另有 5 秒 shutdown_timeout 兜底）。
+    // 关停广播与计数归零通知分开：连接正常结束只唤醒计数等待方，不能误唤醒其它连接的关停 select。
+    let active = Arc::new(AtomicUsize::new(0));
+    let active_notify = Arc::new(Notify::new());
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+
     let mut sig = std::pin::pin!(signal);
     tracing::trace!("loop start");
     loop {
@@ -79,6 +143,14 @@ where
             res = acceptor.accept() => res,
             _ = &mut sig => {
                 tracing::trace!("cancellation triggered");
+                shutdown_requested.store(true, Ordering::SeqCst);
+                shutdown_notify.notify_waiters();
+                if !wait_for_count_zero(&active, &active_notify, SHUTDOWN_WAIT_TIMEOUT).await {
+                    tracing::warn!(
+                        "HTTP/3 shutdown timed out waiting for {} active connection(s)",
+                        active.load(Ordering::SeqCst)
+                    );
+                }
                 return Ok(());
             }
         };
@@ -102,7 +174,13 @@ where
         // server each connection in the background
         let h_svc_cp = h_svc.clone();
         let executor_clone = executor.clone();
+        // 编号 142：计数在 `execute` 之前同步 +1，避免连接已接受但任务尚未开始运行、
+        // 关停方看到 active==0 提前返回的窗口。guard 随任务正常结束/panic 自动归还。
+        let active_guard = ActiveCountGuard::new(active.clone(), active_notify.clone());
+        let shutdown_requested_task = shutdown_requested.clone();
+        let shutdown_notify_task = shutdown_notify.clone();
         executor.execute(async move {
+            let _active_guard = active_guard;
             let mut conn = match h3::server::Connection::new(conn).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -110,8 +188,28 @@ where
                     return;
                 }
             };
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let in_flight_notify = Arc::new(Notify::new());
+            let mut shutting_down = false;
             loop {
-                let resolver = match conn.accept().await {
+                let notified = shutdown_notify_task.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shutdown_requested_task.load(Ordering::SeqCst) {
+                    shutting_down = true;
+                    tracing::trace!("server connection shutting down");
+                    break;
+                }
+                let accepted = tokio::select! {
+                    biased;
+                    _ = notified.as_mut() => {
+                        shutting_down = true;
+                        tracing::trace!("server connection shutting down");
+                        break;
+                    }
+                    res = conn.accept() => res,
+                };
+                let resolver = match accepted {
                     Ok(req) => match req {
                         Some(r) => r,
                         None => {
@@ -128,8 +226,11 @@ where
                         break;
                     }
                 };
+                let request_guard =
+                    ActiveCountGuard::new(in_flight.clone(), in_flight_notify.clone());
                 let h_svc_cp = h_svc_cp.clone();
                 executor_clone.execute(async move {
+                    let _request_guard = request_guard;
                     let (req, stream) = match resolver.resolve_request().await {
                         Ok(req) => req,
                         Err(e) => {
@@ -143,6 +244,18 @@ where
                         tracing::warn!("server request failed: {}", e);
                     }
                 });
+            }
+            if shutting_down {
+                // 编号 142：h3 的 `server::Connection::drop` 会立即 close_connection；
+                // 若直接返回会中断已派发的 serve_request。先等本连接在途请求跑完（同样受 5 秒兜底），
+                // 期间 conn 保持存活且 accept 循环已停止、不再接新流。
+                if !wait_for_count_zero(&in_flight, &in_flight_notify, SHUTDOWN_WAIT_TIMEOUT).await
+                {
+                    tracing::warn!(
+                        "HTTP/3 connection shutdown timed out with {} in-flight request(s)",
+                        in_flight.load(Ordering::SeqCst)
+                    );
+                }
             }
         });
     }
@@ -242,5 +355,78 @@ impl H3Router {
             futures::future::pending().await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_wait_returns_immediately_without_active_connections() {
+        let active = AtomicUsize::new(0);
+        let notify = Notify::new();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_count_zero(&active, &notify, SHUTDOWN_WAIT_TIMEOUT),
+        )
+        .await
+        .expect("active==0 时必须立即返回，不能等满 5 秒超时");
+        assert!(result);
+    }
+
+    #[tokio::test]
+    async fn shutdown_wait_wakes_when_last_connection_finishes() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_notify = Arc::new(Notify::new());
+        let guard = ActiveCountGuard::new(active.clone(), active_notify.clone());
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(guard);
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_count_zero(&active, &active_notify, SHUTDOWN_WAIT_TIMEOUT),
+        )
+        .await
+        .expect("连接归还计数后应唤醒等待方");
+        releaser.await.expect("releaser task 不应 panic");
+        assert!(result);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_wait_times_out_when_connection_never_ends() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_notify = Arc::new(Notify::new());
+        let _guard = ActiveCountGuard::new(active.clone(), active_notify.clone());
+
+        let result = wait_for_count_zero(&active, &active_notify, Duration::from_millis(30)).await;
+        assert!(!result, "活跃连接未结束时必须按超时返回 false");
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn active_count_guard_drop_does_not_trigger_shutdown_broadcast() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_notify = Arc::new(Notify::new());
+        let shutdown_notify = Notify::new();
+        let guard = ActiveCountGuard::new(active.clone(), active_notify.clone());
+
+        let shutdown = shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+        drop(guard);
+
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), shutdown.as_mut())
+                .await
+                .is_err(),
+            "活跃计数归还只能唤醒计数等待方，不能触发关停广播误杀其它连接"
+        );
     }
 }

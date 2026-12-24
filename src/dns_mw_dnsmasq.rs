@@ -49,12 +49,10 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsmasqMiddle
             // 🌟 终极修复：如果是空包（如查 AAAA 但设备只有 IPv4），
             // 必须在权威区盖上 SOA 戳！否则苹果/Windows 设备会拒绝缓存并疯狂发起重试风暴！
             if lookup.answers().is_empty() {
-                use crate::dns::DefaultSOA;
-                let soa = crate::dns::Record::from_rdata(
-                    crate::dns::Name::root(),
-                    local_ttl as u32,
-                    crate::dns::RData::default_soa(),
-                );
+                // 编号 82：与项目其它伪造否定应答同一口径（owner = 查询名，mname/rname 本地），
+                // TTL 用本地应答 TTL（local-ttl 定值再受 rr-ttl-reply-max 压上限，与 87/93/94 一致）。
+                let soa_ttl = crate::dns::local_reply_ttl(ctx);
+                let soa = crate::dns::forge_soa_record(name.clone(), soa_ttl);
                 lookup.add_authority(soa);
             }
 

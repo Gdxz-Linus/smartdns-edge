@@ -237,6 +237,50 @@ option 81 len=2 / 坏 magic），`cargo test`＝48 过 / 0 败（+17 文档测�
   `cargo fmt -p smartdns -- --check` 通过；`cargo test --offline infra::dhcp` 为
   6 passed / 0 failed / 1 ignored（真实局域网 DHCP 用例按既有设计忽略）。
 
+### 3.8 v4 子选项/选项 121/编码器跨边界修复（2026-12-24，编号 135、136、138）
+
+背景：v4 解码路径存在两处「遇到损坏数据就静默截断、返回半截结果」的问题；编码器在写入跨过
+`buffer` 已预留区边界时跳过中间空槽、把新字节直接追加到末尾。三处都位于内嵌库，主程序经
+`dhcproto::v4` 使用相关代码，按项目规则直接在本目录修复并登记。
+
+改动文件及内容：
+
+- `src/v4/relay.rs`
+  - 编号 135：`RelayAgentInformation::decode` 原来用 `while let Ok(opt) = RelayInfo::decode(d)`，
+    某个子选项解码失败时会停在已解出的部分并返回 `Ok`，调用处的 `?` 永远不触发，上层也无法把整项
+    降级为 `Unknown`。改为 `while !d.buffer().is_empty()` 后 `RelayInfo::decode(d)?`：解不动即上抛，
+    由 `DhcpOption::as_option` 的既有 `Err(_) => Unknown` 机制保留原始 code 与载荷。
+    全部子选项合法时循环正常结束，结果不变。
+- `src/v4/options.rs`
+  - 编号 136：option 121（ClasslessStaticRoute）遇到 `prefix_len > 32` 时原来直接 `break`，把已解出的
+    残缺路由表当完整结果返回。改为返回 `DecodeError::IoError(std::io::ErrorKind::InvalidData)`，
+    由外层 `as_option` 降级为 `Unknown`。合法前缀 0..=32、空 option 载荷与自然读空结束语义不变。
+- `src/encoder.rs`
+  - 编号 138：抽出私有 `write_impl`，由 `write_slice` 与 `write<const N>` 共用。跨边界时先填满
+    `offset..buffer.len()` 的已预留槽，再把剩余字节追加到末尾（原实现直接 `extend`，跳过中间槽，
+    但 `offset` 照样前进，导致数据错位）。删掉两处失效的 `expected_len` `debug_assert!`。
+    不跨边界与纯追加（`offset == buffer.len()`、`reserved == 0`）路径行为不变。
+
+新增单测（均通过）：
+
+- 135：`v4::relay::tests::relay_agent_information_rejects_truncated_tail_instead_of_partial_decode`
+  （1 个合法子选项 + 1 字节残渣 → `RelayAgentInformation::decode` 返回 `Err`）。
+- 136：`v4::options::tests::classless_static_route_invalid_prefix_falls_back_to_unknown`
+  （prefix=40 时 `decode_inner` 返回 `InvalidData`，`DhcpOption::decode` 降级为 `Unknown` 且保留原始载荷）。
+- 138：`encoder::tests::write_across_reserved_boundary_fills_slots_before_appending`
+  （预留 2 槽、写 4 字节 → `[0,0,0,0,5,6,7,8]`、`offset == 8`，同时覆盖 `write_slice` 与 `write`）。
+
+验证情况（2026-12-24，Windows 宿主）：
+
+- `cargo test --offline --manifest-path dhcproto/Cargo.toml`（`CARGO_TARGET_DIR` 指向仓库外）：
+  **69 passed / 0 failed**（库单测，较修改前 66 增加 3 条）+ **17 passed / 0 failed**（文档测试）。
+- `cargo fmt --manifest-path dhcproto/Cargo.toml -- --check`：通过。
+- `cargo clippy --offline --manifest-path dhcproto/Cargo.toml --lib --tests`：退出 0，仅有 8 条上游既有
+  lint 提示（`decoder.rs`、`v4/options.rs`、`v6/options.rs`、`v4/mod.rs` 测试），本次改动行无新增告警。
+- 根包：`cargo check --offline` 退出 0；`cargo clippy --offline` 退出 0（仅环境性硬链接缓存告警）；
+  `cargo fmt -p smartdns -- --check` 通过；`cargo test --offline` 为 **812 passed / 6 failed / 4 ignored**，
+  6 条均为任务给定的已知基线偶发失败，无本次引入的新失败。
+
 ## 四、验证方式
 
 统一到内嵌版本后，这几条必须成立（改完顺手跑一次）：

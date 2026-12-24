@@ -1491,21 +1491,34 @@ impl DnsCache {
 
             // 🔐 P2：先写文件头（魔数 + 格式版本 + 条目数）——
             // 以后读到不认识的版本，就能明确说"版本不兼容"，而不是含混的"可能损坏"。
+            //
+            // 编号 56：先写占位头（条目数 0），等全部条目真正写完再回填**实际写入条数**。
+            // 原来头里写的是 `self.total_len()`（另一时刻的内存统计），与实写条数可能不一致，
+            // 下次读档会因此误判「文件损坏」。
             let mut header = Vec::with_capacity(CACHE_HEADER_LEN);
-            emit_cache_header(&mut header, self.total_len() as u32);
+            emit_cache_header(&mut header, 0);
             std::io::Write::write_all(&mut file, &header)?;
 
+            let mut written = 0usize;
             for shard in self.shards.iter() {
                 let mut shard_buffer = Vec::new();
                 {
                     let cache = shard.lock().unwrap_or_else(|e| e.into_inner());
-                    DnsCacheEntry::serialize_many(
+                    written += DnsCacheEntry::serialize_many(
                         cache.iter().map(|(_, entry)| entry),
                         &mut shard_buffer,
                     )?;
                 }
 
                 std::io::Write::write_all(&mut file, &shard_buffer)?;
+            }
+
+            // 回填真实条目数到文件头（魔数 8 + 版本 2 之后，偏移 10，小端 4 字节）
+            {
+                use std::io::Seek;
+                let count = u32::try_from(written).unwrap_or(u32::MAX);
+                file.seek(std::io::SeekFrom::Start((CACHE_HEADER_LEN - 4) as u64))?;
+                std::io::Write::write_all(&mut file, &count.to_le_bytes())?;
             }
 
             file.sync_all()?;
@@ -2157,20 +2170,26 @@ impl<'r> BinDecodable<'r> for DnsCacheEntry {
 }
 
 impl DnsCacheEntry {
+    /// 编号 56：把一批条目序列化写到 `writer`，返回**实际写入的条数**。
+    ///
+    /// 原来 `emit` 失败就静默跳过、`write_all` 的失败也丢掉 —— 条目被悄悄少写，
+    /// 而文件头里的条目数取自另一时刻的 `total_len()`，两边对不上，下次读档就会被
+    /// 误判成「文件损坏」并整份改名存档。现在任一失败都向上返回错误（调用方让整次落盘失败、保留旧档）。
     fn serialize_many<'a>(
         entries: impl Iterator<Item = &'a DnsCacheEntry>,
         writer: &mut impl std::io::Write,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<usize, ProtoError> {
         let mut buf = vec![];
+        let mut written = 0usize;
 
         for entry in entries {
             buf.clear();
             let mut encoder = BinEncoder::new(&mut buf);
-            if (*entry).emit(&mut encoder).is_ok() {
-                let _ = writer.write_all(&buf);
-            }
+            (*entry).emit(&mut encoder)?;
+            writer.write_all(&buf)?;
+            written += 1;
         }
-        Ok(())
+        Ok(written)
     }
 
     fn deserialize_many(data: &[u8]) -> Result<Vec<DnsCacheEntry>, ProtoError> {
@@ -3110,6 +3129,70 @@ mod cache_reload_tests {
         assert!(leftovers.is_empty(), "不该留下临时档，实际有 {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 56：文件头条目数必须等于实际写入条数，覆盖 2 条与 0 条两个边界。
+    #[test]
+    fn persist_header_count_matches_actual_written_entries() {
+        let dir = std::env::temp_dir().join(format!("smartdns-cache-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cache = DnsCache::new(1024, false, 0, 0, 0);
+        for entry in make_test_entries(2) {
+            let key = test_key_of(&entry);
+            cache
+                .get_shard(&key)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, entry);
+        }
+        let two_path = dir.join("two.cache");
+        cache.persist_cache(&two_path);
+
+        let data = std::fs::read(&two_path).expect("落盘后文件应存在");
+        let (version, count) = parse_cache_header(&data).expect("落盘必须写文件头");
+        assert_eq!(version, CACHE_FORMAT_VERSION);
+        assert_eq!(count, 2, "文件头条目数应等于实际写入条数");
+        let (entries, stopped) = deserialize_best_effort(&data[CACHE_HEADER_LEN..]);
+        assert_eq!(entries.len(), 2, "应能从文件里读回 2 条");
+        assert!(stopped.is_none());
+
+        let empty_path = dir.join("empty.cache");
+        DnsCache::new(1024, false, 0, 0, 0).persist_cache(&empty_path);
+
+        let data = std::fs::read(&empty_path).expect("空缓存落盘后文件应存在");
+        let (version, count) = parse_cache_header(&data).expect("空缓存也必须写文件头");
+        assert_eq!(version, CACHE_FORMAT_VERSION);
+        assert_eq!(count, 0, "空缓存的条目数必须是 0");
+        let (entries, stopped) = deserialize_best_effort(&data[CACHE_HEADER_LEN..]);
+        assert!(entries.is_empty(), "空缓存不应读回任何条目");
+        assert!(stopped.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 56：写盘错误必须向上返回，不能再被 `let _ = write_all(...)` 吞掉。
+    #[test]
+    fn serialize_many_propagates_write_error() {
+        struct FailingWriter;
+
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("intentional write failure"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let entries = make_test_entries(1);
+        let mut writer = FailingWriter;
+        assert!(
+            DnsCacheEntry::serialize_many(entries.iter(), &mut writer).is_err(),
+            "writer 失败时 serialize_many 必须返回错误"
+        );
     }
 
     /// 🔐 P2：替换失败时**绝不破坏旧档**（旧版本是"先删旧档再改名"，失败就一份都没有了）。

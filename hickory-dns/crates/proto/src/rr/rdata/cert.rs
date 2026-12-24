@@ -323,10 +323,11 @@ impl From<u8> for Algorithm {
             18..=22 => Self::Unassigned(algorithm),
             23 => Self::ECCGOST12,
             24..=122 => Self::Unassigned(algorithm),
+            123..=251 => Self::Reserved(algorithm),
             252 => Self::INDIRECT,
             253 => Self::PRIVATEDNS,
             254 => Self::PRIVATEOID,
-            _ => Self::Unassigned(algorithm),
+            255 => Self::Reserved(algorithm),
         }
     }
 }
@@ -761,5 +762,17 @@ mod tests {
         if let Err(e) = result {
             assert_eq!(e.to_string(), "invalid cert_record length".to_string());
         }
+    }
+
+    #[test]
+    fn test_algorithm_reserved_ranges() {
+        for algorithm in [123, 251, 255] {
+            assert_eq!(Algorithm::from(algorithm), Algorithm::Reserved(algorithm));
+            assert_eq!(u8::from(Algorithm::Reserved(algorithm)), algorithm);
+        }
+        assert_eq!(Algorithm::from(122), Algorithm::Unassigned(122));
+        assert_eq!(Algorithm::from(252), Algorithm::INDIRECT);
+        assert_eq!(Algorithm::from(253), Algorithm::PRIVATEDNS);
+        assert_eq!(Algorithm::from(254), Algorithm::PRIVATEOID);
     }
 }

@@ -782,7 +782,13 @@ fn decode_inner(
             let mut route_dec = Decoder::new(decoder.read_slice(len)?);
             while let Ok(prefix_len) = route_dec.read_u8() {
                 if prefix_len > 32 {
-                    break;
+                    // 编号 136：原来 `break` —— 静默截断，把已解出的残缺路由当完整路由表返回。
+                    return Err(DecodeError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "invalid classless static route prefix length: {prefix_len} (must be 0..=32)"
+                        ),
+                    )));
                 }
 
                 // Significant bytes to hold the prefix
@@ -2017,5 +2023,32 @@ mod tests {
             Some(DhcpOption::Unknown(_))
         ));
         assert_keeps_server_id(&opts);
+    }
+
+    #[test]
+    fn classless_static_route_invalid_prefix_falls_back_to_unknown() -> Result<()> {
+        // 编号 136：prefix_len=40（>32）后跟 5 字节载荷。
+        // 旧实现遇到 >32 直接 break，把已解出的（这里是 0 条）残缺列表当 Ok 返回；
+        // 修复后 decode_inner 返回 InvalidData，外层 as_option 按既有机制降级为 Unknown。
+        let payload = [0x28u8, 0x0a, 0, 0, 0, 0];
+        let mut dec = Decoder::new(&payload);
+        let err = decode_inner(OptionCode::ClasslessStaticRoute, payload.len(), &mut dec)
+            .expect_err("prefix_len=40 必须解码失败");
+        match err {
+            DecodeError::IoError(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected InvalidData, got {other:?}"),
+        }
+
+        let mut input = vec![121u8, payload.len() as u8];
+        input.extend_from_slice(&payload);
+        let opt = DhcpOption::decode(&mut Decoder::new(&input))?;
+        let DhcpOption::Unknown(unknown) = opt else {
+            panic!("malformed option 121 must fall back to Unknown");
+        };
+        assert_eq!(unknown.code(), OptionCode::ClasslessStaticRoute);
+        assert_eq!(unknown.data(), &payload[..]);
+        Ok(())
     }
 }

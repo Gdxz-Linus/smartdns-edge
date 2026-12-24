@@ -24,7 +24,7 @@ async fn status(State(s): State<Arc<ServeState>>) -> Json<SystemStatus> {
         version: crate::BUILD_VERSION,
         build_date: crate::BUILD_DATE.with_timezone(&chrono::Local),
         uptime: format!("{:?}", app.uptime()),
-        config_loaded_at: format!("{:?}", app.loaded_at().await),
+        config_loaded_at: format!("{:?}", app.loaded_at_wall().await),
         active_queries: app.active_queries(),
         connections_current: limiter.0,
         connections_rejected: limiter.1,

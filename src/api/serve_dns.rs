@@ -57,6 +57,20 @@ async fn serve_dns(
     }
 }
 
+/// 编号 179：DoH JSON 视图的 `name` 参数缺失或为空时都回 400，不能把空串解析成空域名。
+fn validate_query_name(raw: Option<&str>) -> Result<&str, ApiError> {
+    let raw = raw.ok_or_else(|| {
+        ApiError::BadRequest(
+            "missing `name` parameter (this endpoint needs either `name`, or the RFC 8484 form `?dns=<base64url>`)"
+                .to_string(),
+        )
+    })?;
+    if raw.trim().is_empty() {
+        return Err(ApiError::BadRequest("empty `name` parameter".to_string()));
+    }
+    Ok(raw)
+}
+
 async fn process(
     state: &ServeState,
     req: Request,
@@ -148,22 +162,10 @@ async fn process(
             // 🔐 问题 33：`name` 现在是 Option（为了 `?dns=` 形式）。走到这里说明
             // 既没有 `?dns=`、又没给 `name` —— 要给出**可操作**的 400，
             // 而不是让用户对着一句 "missing field" 猜。
-            let name: Name = query_param
-                .name
-                .as_deref()
-                .ok_or_else(|| {
-                    ApiError::BadRequest(
-                        "missing `name` parameter (this endpoint needs either `name`, or the RFC 8484 form `?dns=<base64url>`)"
-                            .to_string(),
-                    )
-                })?
-                .parse()
-                .map_err(|_| {
-                    ApiError::BadRequest(format!(
-                        "invalid `name` parameter: {}",
-                        query_param.name.as_deref().unwrap_or_default()
-                    ))
-                })?;
+            let raw_name = validate_query_name(query_param.name.as_deref())?;
+            let name: Name = raw_name.parse().map_err(|_| {
+                ApiError::BadRequest(format!("invalid `name` parameter: {raw_name}"))
+            })?;
             // 🔐 B8：`?type=` 写错以前被**静默**当成 A 查询（与 `name` 写错回 400 的口径不一致），
             // 用户会拿到一份"看起来正常但答的是另一回事"的结果。
             //
@@ -196,7 +198,10 @@ async fn process(
             // 🌟 核心防线：抛弃存在隐患的 FromRequest 默认提取器，直接读取底层 Body！
             // 强行施加 64KB 物理截断（DNS 协议理论最大极限），超过该字节数底层的读取器会直接抛错掐断流。
             // 这巧妙规避了 Axum `Router::merge` 会静默丢失 Layer 的深坑，精准且彻底地封死了 DoH 的 OOM 攻击面！
-            let bytes = axum::body::to_bytes(req.into_body(), MAX_DNS_MESSAGE).await?;
+            let bytes = match axum::body::to_bytes(req.into_body(), MAX_DNS_MESSAGE).await {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(body_read_error(err)),
+            };
             SerialMessage::binary(bytes, addr, Protocol::Https)
         }
     };
@@ -355,6 +360,20 @@ fn should_return_binary(accepts_dns_message: bool, is_post: bool) -> bool {
 /// 原来 `?dns=` 分支没有上限，超长 base64 会先被完整解码进内存。
 const MAX_DNS_MESSAGE: usize = 65536;
 
+/// 编号 105：把读取请求体的错误转成 `ApiError` —— 超 64 KB 上限回 413，其它错误仍走 500。
+fn body_read_error(err: axum::Error) -> ApiError {
+    // `http_body_util::LengthLimitError` 的 Display 固定为 "length limit exceeded"；
+    // axum 未重导出该类型、Cargo.toml 里也没有对 http-body-util 的直接依赖，
+    // 这里按它的固定文案判定（不是任意读取错误都能命中）。
+    if err.to_string().contains("length limit exceeded") {
+        ApiError::PayloadTooLarge(format!(
+            "DNS message body exceeds the {MAX_DNS_MESSAGE} bytes limit"
+        ))
+    } else {
+        err.into()
+    }
+}
+
 /// 🔐 问题 33：解 RFC 8484 的 `?dns=<base64url>`。
 ///
 /// RFC 8484 规定用的是 **base64url、且不带 `=` 填充**（见该 RFC 第 4.1 节）。
@@ -364,8 +383,14 @@ fn decode_dns_param(encoded: &str) -> Result<Vec<u8>, String> {
     // base64 0.13 的旧式 API（本仓库锁的就是这个版本，见 Cargo.toml）。
     // `URL_SAFE_NO_PAD` 表在 0.13 里以 `Config` 常量形式提供。
     //
-    // 容错：URL 里 `+` 有时被写成空格（表单编码的残留），顺手换回来。
-    let normalized = encoded.trim().replace(' ', "+");
+    // 编号 104：URL 查询串里未编码的 `+` 会被解析成空格（表单编码语义），必须先还原回 `+`；
+    // 原来的 `replace(' ', "+")` 本身是对的，缺的只是把 `+` / `/` 转成 base64url 的 `-` / `_`。
+    // 顺序不能反：先 replace 空格再 trim，否则串首的空格会被 trim 掉（丢掉那个 `+`）。
+    let normalized = encoded
+        .replace(' ', "+")
+        .trim()
+        .replace('+', "-")
+        .replace('/', "_");
 
     // 🔐 编号 49：解码**之前**先按 base64 长度估算上限。
     // 先解码再检查没有意义 —— 内存那时已经分配了。
@@ -506,6 +531,7 @@ mod tests {
     // 而 `crate::dns::DnsResponse`（同名）是内部的响应类型，两者不是一个东西。
     use super::{
         DnsResponse, QueryParam, accepts_dns_message, decode_dns_param, should_return_binary,
+        validate_query_name,
     };
 
     #[test]
@@ -617,6 +643,34 @@ mod tests {
             "这组字节应编码出 URL-safe 专有字符，实际为 {encoded}"
         );
         assert_eq!(decode_dns_param(&encoded).unwrap(), has_url_safe_chars);
+    }
+
+    /// 编号 104：标准 base64 的 `+` / `/` 及 URL 解码成空格的 `+` 都兼容成 base64url。
+    #[test]
+    fn dns_param_accepts_standard_base64_and_url_decoded_plus() {
+        let wire = [0xFB, 0xFF, 0xBF];
+        let standard = base64::encode_config(&wire, base64::STANDARD_NO_PAD);
+        assert!(
+            standard.contains('+') && standard.contains('/'),
+            "测试向量必须同时覆盖 `+` 与 `/`，实际为 {standard}"
+        );
+        let url_safe = base64::encode_config(&wire, base64::URL_SAFE_NO_PAD);
+        let url_decoded_plus = standard.replace('+', " ");
+        assert!(
+            url_decoded_plus.starts_with(' '),
+            "测试向量必须以空格开头，覆盖 URL 未编码 `+` 的还原路径，实际为 {url_decoded_plus}"
+        );
+        for encoded in [
+            standard.as_str(),
+            url_decoded_plus.as_str(),
+            url_safe.as_str(),
+        ] {
+            assert_eq!(
+                decode_dns_param(encoded).unwrap(),
+                wire,
+                "标准 base64 / URL 解码形态 / base64url 都应解出相同的字节"
+            );
+        }
     }
 
     /// 非法输入要**明确报错**，且错误信息里要留下"该怎么写"的线索。
@@ -735,6 +789,33 @@ mod tests {
         assert!(p.name.is_none(), "?dns= 形式本就不带 name");
         assert!(p.dns.is_some(), "dns 参数应被收下");
     }
+
+    /// 编号 179：DoH JSON 视图的 `name` 参数缺失、空串或纯空白都必须回 400。
+    #[test]
+    fn query_name_rejects_missing_empty_and_whitespace() {
+        use crate::api::ApiError;
+
+        assert!(matches!(
+            validate_query_name(None),
+            Err(ApiError::BadRequest(msg)) if msg.contains("missing `name` parameter")
+        ));
+
+        for raw in ["", " ", "\t\n"] {
+            let param: QueryParam =
+                serde_json::from_value(serde_json::json!({ "name": raw })).unwrap();
+            let err =
+                validate_query_name(param.name.as_deref()).expect_err("空/空白 name 必须被拒绝");
+            assert!(
+                matches!(err, ApiError::BadRequest(ref msg) if msg.contains("empty `name` parameter")),
+                "{raw:?} 应返回 empty name 的 400 错误"
+            );
+        }
+
+        assert_eq!(
+            validate_query_name(Some("example.com")).ok(),
+            Some("example.com")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -763,5 +844,35 @@ mod dns_param_size_tests {
         let encoded = base64::encode_config(&wire, base64::URL_SAFE_NO_PAD);
         let decoded = decode_dns_param(&encoded).expect("正常参数必须能解码");
         assert_eq!(decoded, wire);
+    }
+}
+
+/// 编号 105：DoH POST 超限错误的映射。
+#[cfg(test)]
+mod body_limit_tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    /// 编号 105：真实 `to_bytes` 超限错误必须映射为 413。
+    #[tokio::test]
+    async fn oversized_body_maps_to_payload_too_large() {
+        let body = axum::body::Body::from(vec![0u8; MAX_DNS_MESSAGE + 1]);
+        let err = axum::body::to_bytes(body, MAX_DNS_MESSAGE)
+            .await
+            .expect_err("超限请求体必须由 to_bytes 拒绝");
+
+        let response = body_read_error(err).into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// 编号 105：等于上限的请求体仍正常接受（边界对照）。
+    #[tokio::test]
+    async fn body_at_limit_is_accepted() {
+        let body = axum::body::Body::from(vec![0u8; MAX_DNS_MESSAGE]);
+        let bytes = axum::body::to_bytes(body, MAX_DNS_MESSAGE)
+            .await
+            .expect("等于上限的请求体应被接受");
+        assert_eq!(bytes.len(), MAX_DNS_MESSAGE);
     }
 }

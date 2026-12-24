@@ -77,7 +77,11 @@ impl RelayAgentInformation {
 impl Decodable for RelayAgentInformation {
     fn decode(d: &mut crate::Decoder<'_>) -> super::DecodeResult<Self> {
         let mut opts = HashMap::new();
-        while let Ok(opt) = RelayInfo::decode(d) {
+        // 编号 135：原来是 `while let Ok(opt)` —— 子选项解码失败时静默停在已解出的部分，
+        // 把半截集合当完整结果返回（调用处的 `?` 永远不触发，上层无法降级为 Unknown）。
+        // 现在解不动就上抛，由 `DhcpOption::as_option` 的既有机制（Err(_) => Unknown）降级。
+        while !d.buffer().is_empty() {
+            let opt = RelayInfo::decode(d)?;
             opts.insert(RelayCode::from(&opt), opt);
         }
         Ok(RelayAgentInformation(opts))
@@ -440,5 +444,19 @@ mod tests {
         )?;
 
         Ok(())
+    }
+
+    #[test]
+    fn relay_agent_information_rejects_truncated_tail_instead_of_partial_decode() {
+        // 一个合法子选项（code=1, len=2, data=[0xaa,0xbb]）后面跟 1 字节残渣 0xff：
+        // 旧实现 `while let Ok` 遇到残渣解码失败会静默返回只含 1 项的 Ok；
+        // 修复后必须上抛 Err，由上层 DhcpOption::as_option 降级为 Unknown。
+        let bytes = [1u8, 2, 0xaa, 0xbb, 0xff];
+        let mut dec = crate::Decoder::new(&bytes);
+        let res = RelayAgentInformation::decode(&mut dec);
+        assert!(
+            res.is_err(),
+            "合法子选项后的残渣必须返回 Err，不能静默返回部分结果: {res:?}"
+        );
     }
 }

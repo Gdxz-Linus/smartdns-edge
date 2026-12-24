@@ -48,23 +48,21 @@ impl<'a> Encoder<'a> {
         self.offset
     }
 
-    /// write bytes to buffer
-    /// Return:
-    ///     number of bytes written
-    pub fn write_slice(&mut self, bytes: &[u8]) -> EncodeResult<()> {
+    /// 编号 138：写入字节的公共实现。跨边界时先把 `offset..buffer.len()` 那段「已预留但未写」的槽填满，
+    /// 再追加剩下的；原来是直接把新字节 append 到末尾、跳过了中间那段（offset 却照样前进 → 数据错位）。
+    fn write_impl(&mut self, bytes: &[u8]) -> EncodeResult<()> {
         let additional = bytes.len();
-        // space already reserved, we may not need this
         if self.offset + additional <= self.buffer.len() {
-            // if self.offset == self.buffer.len() indexing can panic
             for (byte, b) in self.buffer[self.offset..].iter_mut().zip(bytes.iter()) {
                 *byte = *b;
             }
         } else {
-            let expected_len = self.buffer.len() + additional;
-            self.buffer.reserve(additional);
-            self.buffer.extend_from_slice(bytes);
-
-            debug_assert!(self.buffer.len() == expected_len);
+            let reserved = self.buffer.len() - self.offset;
+            let (into_slots, to_append) = bytes.split_at(bytes.len().min(reserved));
+            for (byte, b) in self.buffer[self.offset..].iter_mut().zip(into_slots.iter()) {
+                *byte = *b;
+            }
+            self.buffer.extend_from_slice(to_append);
         }
 
         let index = self
@@ -75,30 +73,16 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    /// write bytes to buffer
+    /// Return:
+    ///     number of bytes written
+    pub fn write_slice(&mut self, bytes: &[u8]) -> EncodeResult<()> {
+        self.write_impl(bytes)
+    }
+
     /// Write const number of bytes to buffer
     pub fn write<const N: usize>(&mut self, bytes: [u8; N]) -> EncodeResult<()> {
-        // TODO: refactor this and above method?
-        // only difference is zip & extend
-        let additional = bytes.len();
-        // space already reserved, we may not need this
-        if self.offset + additional <= self.buffer.len() {
-            // if self.offset == self.buffer.len() indexing can panic
-            for (byte, b) in self.buffer[self.offset..].iter_mut().zip(bytes) {
-                *byte = b;
-            }
-        } else {
-            let expected_len = self.buffer.len() + additional;
-            self.buffer.reserve(additional);
-            self.buffer.extend(bytes);
-            debug_assert!(self.buffer.len() == expected_len);
-        }
-
-        let index = self
-            .offset
-            .checked_add(additional)
-            .ok_or(EncodeError::AddOverflow)?;
-        self.offset = index;
-        Ok(())
+        self.write_impl(&bytes)
     }
 
     /// write a u8
@@ -192,6 +176,26 @@ mod tests {
         enc.write_slice(&[0, 1, 2, 3])?;
         assert_eq!(enc.buffer, &mut vec![0, 1, 2, 3]);
         assert_eq!(enc.offset, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn write_across_reserved_boundary_fills_slots_before_appending() -> EncodeResult<()> {
+        // 预留 2 个空槽、写入 4 字节：必须覆盖 offset..buffer.len() 两个槽，再追加剩余 2 字节。
+        let mut buf = vec![0u8; 6];
+        let mut enc = Encoder::new(&mut buf);
+        enc.offset = 4;
+        enc.write_slice(&[5, 6, 7, 8])?;
+        assert_eq!(enc.buffer(), &[0, 0, 0, 0, 5, 6, 7, 8]);
+        assert_eq!(enc.offset, 8);
+
+        // 定长 write 入口与 write_slice 共用 write_impl，跨边界行为必须一致。
+        let mut buf = vec![0u8; 6];
+        let mut enc = Encoder::new(&mut buf);
+        enc.offset = 4;
+        enc.write([5, 6, 7, 8])?;
+        assert_eq!(enc.buffer(), &[0, 0, 0, 0, 5, 6, 7, 8]);
+        assert_eq!(enc.offset, 8);
         Ok(())
     }
 }

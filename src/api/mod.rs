@@ -157,6 +157,8 @@ enum ApiError {
     /// 🔐 P2：目标已存在（例如重复的域名规则）—— 语义是 409 Conflict，不是 500。
     Conflict(String),
     NotFound(String),
+    /// 编号 105：请求体超过 64 KB 上限 —— 413，不是 500。
+    PayloadTooLarge(String),
 }
 
 // Tell axum how to convert `AppError` into a response.
@@ -186,6 +188,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(err) => (StatusCode::BAD_REQUEST, err),
             ApiError::Conflict(err) => (StatusCode::CONFLICT, err),
             ApiError::NotFound(err) => (StatusCode::NOT_FOUND, err),
+            ApiError::PayloadTooLarge(err) => (StatusCode::PAYLOAD_TOO_LARGE, err),
         };
         (status, Json(serde_json::json!({ "error": message }))).into_response()
     }

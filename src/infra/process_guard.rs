@@ -105,13 +105,46 @@ pub enum ProcessGuardError {
     IoError(#[from] io::Error),
 }
 
+/// 编号 108：读取文件时**禁止跟随符号链接**并核对是普通文件（与 `open_for_write_no_follow` 对称）。
+/// 原来用 `File::open` 跟随符号链接、且 `read_to_string` 无长度上限 —— `/tmp` 全局可写，
+/// 预置一个指向 `/dev/zero` 的链接会让这个进程把内存读爆（写路径早就防护了，读路径漏了）。
+fn open_for_read_no_follow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to read {} as a pid file: it is not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().read(true).open(path)
+    }
+}
+
 /// 读出 PID 文件里的进程号。
 ///
 /// 空文件、内容不是数字、读不动（权限/占用）都算"读不到" → `Err`，由调用方如实说明，
 /// 绝不退回一个含义不明的 0。
 fn read_pid(path: &Path) -> io::Result<u32> {
     let mut content = String::new();
-    File::open(path)?.read_to_string(&mut content)?;
+    // 编号 108：PID 文件内容最长几字节 → 读 64 字节上限，避免被 `/dev/zero` 之类撑爆内存。
+    open_for_read_no_follow(path)?
+        .take(64)
+        .read_to_string(&mut content)?;
 
     content.trim().parse::<u32>().map_err(|_| {
         io::Error::new(
@@ -669,5 +702,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 108：读取 PID 文件同样不得跟随符号链接。
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pid_file_is_refused_on_read() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-guard-read-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("victim.txt");
+        std::fs::write(&target, b"1234").unwrap();
+        let link = dir.join("smartdns.pid");
+        symlink(&target, &link).unwrap();
+
+        let err = read_pid(&link).expect_err("read_pid must refuse a symlinked pid file");
+        let msg = err.to_string();
+        assert!(
+            err.raw_os_error() == Some(libc::ELOOP)
+                || msg.contains("Too many levels of symbolic links")
+                || msg.contains("symbolic link"),
+            "unexpected error: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"1234",
+            "target file must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 108：PID 文件读取有 64 字节上限，超长内容必须拒绝。
+    #[test]
+    fn oversized_pid_file_is_rejected() {
+        let path = tmp_path("oversized.pid");
+        let _ = std::fs::remove_file(&path);
+        // 前 64 字节全是空白，合法 PID 在第 65 字节之后：
+        // 旧实现无上限读取会解析成 1234，加了 64 字节上限后必须被拒绝。
+        std::fs::write(&path, format!("{}1234", " ".repeat(64))).unwrap();
+
+        assert!(
+            read_pid(&path).is_err(),
+            "超过 64 字节的 PID 文件必须被拒绝"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 编号 108：特殊文件不是普通文件，必须拒绝读取。
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_pid_file_is_refused_on_read() {
+        let special = Path::new("/dev/zero");
+        if special.exists() {
+            assert!(
+                open_for_read_no_follow(special).is_err(),
+                "非普通文件必须被 open_for_read_no_follow 拒绝"
+            );
+        }
     }
 }

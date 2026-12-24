@@ -93,13 +93,14 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for DnsIpsetNftse
 
         // 🔐 Q2/Q4：写进集合的条目带不带过期时间（`ipset-timeout` / `nftset-timeout`）
         // 📌 甲类：这两个开关**可按规则组区分**，所以走 `ctx` 而不是 `ctx.cfg()`
-        let ipset_expiry = set_expiry_seconds(lookup, ctx.ipset_timeout(), ctx.rr_ttl());
+        let ipset_expiry = set_expiry_seconds(lookup, ctx.ipset_timeout(), ctx.effective_rr_ttl());
         // 非 Linux 或不带 nft 特性的构建里，下面那两个写入块不参与编译，这个值也就没人用
         #[cfg_attr(
             not(all(feature = "nft", target_os = "linux")),
             allow(unused_variables)
         )]
-        let nftset_expiry = set_expiry_seconds(lookup, ctx.nftset_timeout(), ctx.rr_ttl());
+        let nftset_expiry =
+            set_expiry_seconds(lookup, ctx.nftset_timeout(), ctx.effective_rr_ttl());
         #[cfg_attr(
             not(all(feature = "nft", target_os = "linux")),
             allow(unused_variables)

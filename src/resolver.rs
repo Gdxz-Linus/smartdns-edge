@@ -24,7 +24,18 @@ impl ResolveCommand {
         let proto = self.proto();
         // 如果没写 -s，就必须老老实实去读网卡的系统 DNS！
         let mut server = match self.global_server() {
-            Some(s) => DnsUrl::from_str(s).ok(),
+            Some(s) => match DnsUrl::from_str(s) {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    // 编号 70：`-s` 写了非法值原来被 `.ok()` 吞掉，退化为读本机系统 DNS。
+                    // resolve 分支不安装日志 dispatcher，必须同时写 stderr 才能让命令行用户看到原因。
+                    let message =
+                        format!("invalid server address `{s}` given via -s/--server: {err:?}");
+                    crate::log::error!("{message}");
+                    eprintln!("{message}");
+                    std::process::exit(1);
+                }
+            },
             None => {
                 if proto.is_some() {
                     // 如果用户没指定 -s，但强制指定了特殊协议 (如 -T 走 TCP)

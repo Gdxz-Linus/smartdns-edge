@@ -150,8 +150,11 @@ impl DnsHostsMiddleware {
 /// （`handle` 里 `hosts.lookup_static_host(...)` 返回 `None` 就会 `next.run(...)`），
 /// 比"让客户端超时"好得多；同时限流告警，让人知道 hosts 没生效。
 async fn read_hosts_blocking(pattern: Option<String>) -> (Hosts, bool) {
-    match tokio::task::spawn_blocking(move || read_hosts_files(&hosts_paths(pattern.as_deref())))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        let (user, system) = hosts_paths(pattern.as_deref());
+        read_hosts_files(&user, &system)
+    })
+    .await
     {
         Ok(v) => v,
         Err(err) => {
@@ -286,21 +289,29 @@ fn system_hosts_paths() -> Vec<String> {
     Vec::new()
 }
 
-fn hosts_paths(hosts_file_pattern: Option<&str>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
+fn hosts_paths(hosts_file_pattern: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut user = Vec::new();
     if let Some(pattern) = hosts_file_pattern
         && let Ok(entries) = glob::glob(pattern)
     {
-        paths.extend(entries.flatten());
+        user.extend(entries.flatten());
     }
-    paths.extend(system_hosts_paths().into_iter().map(PathBuf::from));
-    paths.sort();
-    paths.dedup();
-    paths
+    user.sort();
+    user.dedup();
+
+    let mut system: Vec<PathBuf> = system_hosts_paths()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    system.sort();
+    system.dedup();
+    // 保持改动前“跨来源按路径去重”的语义：用户 hosts-file 恰好指向系统 hosts 时不重复加载。
+    system.retain(|path| !user.contains(path));
+
+    (user, system)
 }
 
-fn read_hosts_files(paths: &[PathBuf]) -> (Hosts, bool) {
-    let mut hosts = Hosts::default();
+fn read_hosts_group(paths: &[PathBuf], hosts: &mut Hosts) -> bool {
     let mut has_content = false;
     for path in paths {
         if !path.is_file() {
@@ -320,6 +331,19 @@ fn read_hosts_files(paths: &[PathBuf]) -> (Hosts, bool) {
             log::error!("{}", err);
         }
     }
+    has_content
+}
+
+fn read_hosts_files(user: &[PathBuf], system: &[PathBuf]) -> (Hosts, bool) {
+    let mut hosts = Hosts::default();
+    let user_has_content = read_hosts_group(user, &mut hosts);
+    let system_has_content = read_hosts_group(system, &mut hosts);
+    // 用户组匹配到文件时，只以用户组判空；未匹配（未配置或 glob 无命中）才看系统组。
+    let has_content = if user.is_empty() {
+        system_has_content
+    } else {
+        user_has_content
+    };
     (hosts, has_content)
 }
 
@@ -346,28 +370,44 @@ mod tests {
 
         let empty = dir.path.join("empty.hosts");
         std::fs::write(&empty, b"\n   \n")?;
-        let (_, has_content) = read_hosts_files(&[empty]);
-        assert!(
-            !has_content,
-            "只有空白的 hosts 文件应报告 has_content=false"
-        );
 
         let filled = dir.path.join("filled.hosts");
         std::fs::write(&filled, b"127.0.0.1  p2-test.local\n")?;
-        let (_, has_content) = read_hosts_files(&[filled]);
-        assert!(has_content, "有内容的 hosts 文件应报告 has_content=true");
+
+        let (_, has_content) = read_hosts_files(std::slice::from_ref(&empty), &[]);
+        assert!(
+            !has_content,
+            "用户组只有空白的 hosts 文件应报告 has_content=false"
+        );
+
+        let (_, has_content) = read_hosts_files(&[], std::slice::from_ref(&filled));
+        assert!(
+            has_content,
+            "未配置用户 hosts-file 时，系统组有内容应报告 has_content=true"
+        );
+
+        let (_, has_content) =
+            read_hosts_files(std::slice::from_ref(&empty), std::slice::from_ref(&filled));
+        assert!(!has_content, "用户组有空文件时不得被系统组的内容顶成 true");
+
+        let (_, has_content) = read_hosts_files(std::slice::from_ref(&filled), &[]);
+        assert!(
+            has_content,
+            "用户组有内容的 hosts 文件应报告 has_content=true"
+        );
 
         Ok(())
     }
 
     #[test]
     fn hosts_paths_without_pattern_include_system_hosts() {
-        let paths = hosts_paths(None);
+        let (user, system) = hosts_paths(None);
         let system_paths = system_hosts_paths()
             .into_iter()
             .map(PathBuf::from)
             .collect::<Vec<_>>();
-        assert_eq!(paths, system_paths);
+        assert!(user.is_empty(), "未配置 hosts-file 时用户组应为空");
+        assert_eq!(system, system_paths);
     }
 
     #[test]
@@ -376,7 +416,7 @@ mod tests {
         let hosts_file = dir.path.join("hosts");
         std::fs::write(&hosts_file, b"1.2.3.4 merged-hosts-test\n")?;
 
-        let (hosts, has_content) = read_hosts_files(&[hosts_file]);
+        let (hosts, has_content) = read_hosts_files(&[hosts_file], &[]);
         assert!(has_content);
         let ips = match hosts.lookup_static_host(&Query::query(
             "merged-hosts-test".parse().unwrap(),

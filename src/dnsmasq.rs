@@ -12,6 +12,7 @@ use std::io::BufRead;
 use crate::collections::DomainMap;
 use crate::dns::{Name, RData};
 use crate::libdns::proto::rr::RecordType;
+use crate::log::warn;
 
 pub struct LanClientStore {
     zone: Option<Name>,
@@ -182,10 +183,13 @@ impl FromStr for ClientInfo {
 
         let mut parts = s.split(' ').filter(|p| !p.is_empty());
 
-        let timestamp = parts
-            .next()
-            .and_then(|timestamp| i64::from_str(timestamp).ok())
-            .unwrap_or(0); // 🌟 直接用原始时间戳，干干净净
+        // 编号 83：首列时间戳不是整数就整行无效（与 MAC/IP/host 字段不一致时同口径）。
+        // 原来 `unwrap_or(0)` → `expires_at = 0`，而 `is_expired` 的判据是 `expires_at > 0 && ...`
+        // → 该租约永不过期、也无任何告警。
+        let timestamp = match parts.next().and_then(|t| i64::from_str(t).ok()) {
+            Some(v) => v,
+            None => return Err(()),
+        };
 
         let mac = match parts.next() {
             Some(v) => v.to_string(),
@@ -225,6 +229,7 @@ fn read_lease_file<P: AsRef<Path>>(
 
     // 🌟 1. 获取当前的时间戳，准备作为“生死审判”的标准
     let now_ts = chrono::Utc::now().timestamp();
+    let mut skipped = 0usize;
 
     for line in reader.lines() {
         let line = match line {
@@ -238,20 +243,31 @@ fn read_lease_file<P: AsRef<Path>>(
             continue;
         }
 
-        if let Ok(mut client_info) = ClientInfo::from_str(line) {
-            // 🌟 2. 核心修复：发现是过期的历史设备，直接忽略（continue），绝不进冰柜！
-            if client_info.is_expired(now_ts) {
-                continue;
-            }
+        match ClientInfo::from_str(line) {
+            Ok(mut client_info) => {
+                // 🌟 2. 核心修复：发现是过期的历史设备，直接忽略（continue），绝不进冰柜！
+                if client_info.is_expired(now_ts) {
+                    continue;
+                }
 
-            if let Some(z) = zone
-                && let Ok(host) = client_info.host.clone().append_name(z)
-            {
-                client_info.host = host;
+                if let Some(z) = zone
+                    && let Ok(host) = client_info.host.clone().append_name(z)
+                {
+                    client_info.host = host;
+                }
+                client_info.host.set_fqdn(true);
+                map.insert(client_info.host.clone().into(), client_info);
             }
-            client_info.host.set_fqdn(true);
-            map.insert(client_info.host.clone().into(), client_info);
+            Err(()) => skipped += 1,
         }
+    }
+
+    if skipped > 0 {
+        warn!(
+            "dnsmasq lease file {}: {} malformed line(s) skipped",
+            path.as_ref().display(),
+            skipped
+        );
     }
 
     Ok(map.into())
@@ -275,6 +291,52 @@ mod tests {
         assert_eq!(client_info.expires_at, 1702763919);
         assert_eq!(client_info.host, Name::from_str("andy-pc").unwrap());
         assert_eq!(client_info.ip, "192.168.100.16".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn parse_client_info_rejects_invalid_timestamp() {
+        assert!(
+            ClientInfo::from_str(
+                "notanumber c5:65:92:0b:b5:72 192.168.100.16 Andy-PC 01:c5:65:92:0b:b5:72"
+            )
+            .is_err(),
+            "首列时间戳不是整数时整行必须无效"
+        );
+    }
+
+    #[test]
+    fn read_lease_file_skips_malformed_timestamp_line() {
+        let path = std::env::temp_dir().join(format!(
+            "smartdns-dhcp-leases-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+                "notanumber c5:65:92:0b:b5:72 192.168.100.16 bad-pc 01:c5:65:92:0b:b5:72\n",
+                "4102444800 c5:65:92:0b:b5:72 192.168.100.17 good-pc 01:c5:65:92:0b:b5:72\n",
+            ),
+        )
+        .unwrap();
+
+        let clients = read_lease_file(&path, None).unwrap();
+        assert!(
+            clients.find(&Name::from_str("bad-pc").unwrap()).is_none(),
+            "时间戳损坏的租约行必须被跳过"
+        );
+        assert_eq!(
+            clients
+                .find(&Name::from_str("good-pc").unwrap())
+                .map(|client| client.ip),
+            Some("192.168.100.17".parse::<IpAddr>().unwrap()),
+            "正常租约行必须保留"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

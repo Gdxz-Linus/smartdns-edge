@@ -635,7 +635,7 @@ impl Ord for Record {
             Ordering::Equal => {}
         }
         compare_or_equal!(self, other, dns_class);
-        compare_or_equal!(self, other, ttl);
+        // 编号 182：与 PartialEq（RFC 2136，排除 TTL）保持一致，TTL 不参与排序。
         compare_or_equal!(self, other, rdata);
         Ordering::Equal
     }
@@ -875,6 +875,25 @@ mod tests {
             println!("r, g: {r:?}, {g:?}");
             assert_eq!(r.cmp(g), Ordering::Less);
         }
+    }
+
+    #[test]
+    fn test_order_ignores_ttl() {
+        let mut first = Record::from_rdata(
+            Name::from_str("www.example.com").unwrap(),
+            5,
+            RData::A(A::new(192, 168, 0, 1)),
+        );
+        first.set_dns_class(DNSClass::IN);
+        let mut second = first.clone();
+        second.set_ttl(300);
+
+        assert_eq!(first, second, "PartialEq 按 RFC 2136 不比较 TTL");
+        assert_eq!(
+            first.cmp(&second),
+            Ordering::Equal,
+            "Ord 必须与 PartialEq 一致，不因 TTL 不同而分出先后"
+        );
     }
 
     #[cfg(feature = "mdns")]

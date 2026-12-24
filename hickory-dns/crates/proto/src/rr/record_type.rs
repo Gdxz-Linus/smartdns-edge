@@ -233,6 +233,7 @@ impl FromStr for RecordType {
             "DS" => Ok(Self::DS),
             "HINFO" => Ok(Self::HINFO),
             "HTTPS" => Ok(Self::HTTPS),
+            "IXFR" => Ok(Self::IXFR),
             "KEY" => Ok(Self::KEY),
             "MX" => Ok(Self::MX),
             "NAPTR" => Ok(Self::NAPTR),
@@ -242,6 +243,7 @@ impl FromStr for RecordType {
             "NS" => Ok(Self::NS),
             "NULL" => Ok(Self::NULL),
             "OPENPGPKEY" => Ok(Self::OPENPGPKEY),
+            "OPT" => Ok(Self::OPT),
             "PTR" => Ok(Self::PTR),
             "RRSIG" => Ok(Self::RRSIG),
             "SIG" => Ok(Self::SIG),
@@ -252,6 +254,7 @@ impl FromStr for RecordType {
             "TLSA" => Ok(Self::TLSA),
             "TXT" => Ok(Self::TXT),
             "TSIG" => Ok(Self::TSIG),
+            "ZERO" => Ok(Self::ZERO),
             "ANY" | "*" => Ok(Self::ANY),
             _ => Err(ProtoErrorKind::UnknownRecordTypeStr(str.to_string()).into()),
         }
@@ -535,8 +538,10 @@ mod tests {
             "CNAME",
             "CSYNC",
             "HINFO",
+            "IXFR",
             "NULL",
             "MX",
+            "OPT",
             "NAPTR",
             "NS",
             "OPENPGPKEY",
@@ -546,6 +551,7 @@ mod tests {
             "SSHFP",
             "TLSA",
             "TXT",
+            "ZERO",
             "ANY",
             "AXFR",
         ];
@@ -575,6 +581,21 @@ mod tests {
             let rtype: RecordType = name.parse().unwrap();
             assert_eq!(rtype.to_string().to_ascii_uppercase().as_str(), *name);
             assert!(rtypes.insert(rtype));
+        }
+    }
+
+    #[test]
+    fn test_record_type_parse_ixfr_opt_zero_case_insensitive() {
+        for (text, expected) in [
+            ("ixfr", RecordType::IXFR),
+            ("IXFR", RecordType::IXFR),
+            ("opt", RecordType::OPT),
+            ("OPT", RecordType::OPT),
+            ("zero", RecordType::ZERO),
+            ("ZERO", RecordType::ZERO),
+        ] {
+            let parsed: RecordType = text.parse().unwrap();
+            assert_eq!(parsed, expected, "{text} 应解析为 {expected}");
         }
     }
 

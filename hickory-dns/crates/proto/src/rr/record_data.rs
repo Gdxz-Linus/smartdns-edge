@@ -1049,8 +1049,20 @@ impl fmt::Display for RData {
             Self::NAPTR(naptr) => w(f, naptr),
             Self::NULL(null) => w(f, null),
             Self::OPENPGPKEY(openpgpkey) => w(f, openpgpkey),
-            // Opt has no display representation
-            Self::OPT(_) => Err(fmt::Error),
+            // 编号 183：OPT 没有常规文本表示；按 RFC 3597 §5 输出 `\# <长度> <十六进制>`，
+            // 避免 `to_string()` 返回 Err 后 panic（主工程的 DoH JSON / resolve / 审计会直接显示记录）。
+            Self::OPT(opt) => {
+                let mut buf = Vec::new();
+                {
+                    let mut encoder = BinEncoder::new(&mut buf);
+                    opt.emit(&mut encoder).map_err(|_| fmt::Error)?;
+                }
+                write!(f, "\\# {}", buf.len())?;
+                for byte in &buf {
+                    write!(f, " {byte:02x}")?;
+                }
+                Ok(())
+            }
             // to_lowercase for rfc4034 and rfc6840
             Self::SOA(soa) => w(f, soa),
             // to_lowercase for rfc4034 and rfc6840
@@ -1131,7 +1143,8 @@ mod tests {
 
     use super::*;
     use crate::rr::domain::Name;
-    use crate::rr::rdata::{MX, SOA, SRV, TXT};
+    use crate::rr::rdata::opt::{EdnsCode, EdnsOption};
+    use crate::rr::rdata::{MX, OPT, SOA, SRV, TXT};
     use crate::serialize::binary::bin_tests::test_emit_data_set;
 
     fn get_data() -> Vec<(RData, Vec<u8>)> {
@@ -1335,5 +1348,22 @@ mod tests {
     #[test]
     fn test_write_to() {
         test_emit_data_set(get_data(), |e, d| d.emit(e));
+    }
+
+    #[test]
+    fn test_opt_display_uses_rfc3597_generic_format() {
+        let empty = RData::OPT(OPT::new(vec![]));
+        assert_eq!(empty.to_string(), r"\# 0");
+
+        let code = EdnsCode::Unknown(0x1234);
+        let opt = OPT::new(vec![(code, EdnsOption::Unknown(0x1234, vec![0xde, 0xad]))]);
+        let rdata = RData::OPT(opt);
+        assert_eq!(rdata.to_string(), r"\# 6 12 34 00 02 de ad");
+
+        // 其它类型的 Display 保持不变。
+        assert_eq!(
+            RData::A(A::from(Ipv4Addr::new(192, 0, 2, 1))).to_string(),
+            "192.0.2.1"
+        );
     }
 }

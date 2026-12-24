@@ -42,6 +42,34 @@
    `acceptor.accept()` 错误都 `return Err(e)`，单个 QUIC 连接握手失败或对端异常会让
    整个服务停止接受新连接。现在记录 `warn` 后 `continue`，只跳过该次接受失败。
 
+5. **关停时等待活跃连接与在途请求（2026-12-24，编号 142）**：
+   - `serve_inner` 收到 `signal` 后置 `AtomicBool` 关停标志并 `shutdown_notify.notify_waiters()`，然后等待活跃连接计数
+     归零（`tokio::time::timeout` 上限 5 秒，与 `app.rs` 的 `shutdown_timeout` 对齐）；`active == 0` 时立即返回。
+   - 每个连接任务在 `executor.execute` **之前**同步登记 `ActiveCountGuard`，任务正常结束、出错、被取消或
+     panic 时由 `Drop` 归还计数并唤醒等待方；连接内 `conn.accept()` 循环与关停广播 `select`，收到后退出循环、
+     不再接新流。`SharedExec` 与 `serve_with_shutdown` 签名均未改。
+   - 在途请求收尾：`h3::server::Connection` 的 `Drop` 会立即 `close_connection`，所以本地关停退出 accept 循环后，
+     连接任务先用同一 `ActiveCountGuard`/`wait_for_count_zero` 等待本连接已派发的 `serve_request` 归零（同样 5 秒
+     兜底），再让 `conn` 离开作用域；期间 `conn` 保持存活，已派发请求可正常写完响应。对端正常结束（`None`）
+     与 accept 出错路径不等待，保持原有即时退出行为。
+   - 防丢通知与隔离：等待方先 `Notified::enable()` 登记等待器、再检查 `AtomicBool`/`AtomicUsize`，覆盖
+     「查完计数到登记等待器之间计数恰好归零并 `notify_waiters()`」的竞态窗口；**关停广播 `Notify` 与计数归零
+     `Notify` 分成两个实例**，连接正常结束只唤醒计数等待方，避免误唤醒其它连接的关停 `select`（已加回归测试）。
+   - `Cargo.toml`：为 tokio 补 `rt`/`sync`/`time` features（保留原 `macros`），使 `axum-h3` 脱离根包独立编译时
+     也能使用 `Notify`、`timeout` 和 `#[tokio::test]`；同时为 `axum` 补 `tokio` feature —— 本项目第 1 条本地改动
+     注入 `axum::extract::ConnectInfo` 需要它，否则独立编译 `axum-h3` 会报 `ConnectInfo` 未找到。未新增 crate 依赖。
+   - 新增单测（`src/lib.rs` 的 `mod tests`）：`shutdown_wait_returns_immediately_without_active_connections`、
+     `shutdown_wait_wakes_when_last_connection_finishes`、`shutdown_wait_times_out_when_connection_never_ends`、
+     `active_count_guard_drop_does_not_trigger_shutdown_broadcast`，覆盖抽取出的关停等待/计数核心逻辑（`active == 0`
+     立即返回、最后计数归还时被唤醒、卡住时按超时返回、连接结束不触发关停广播）。未构造完整 `PeerAcceptor` mock，
+     因其关联类型需实现整套 `h3::quic` trait，收益低。
+   - 验证情况（2026-12-24，Windows 宿主）：`cargo test --offline --manifest-path axum-h3/Cargo.toml`
+     **4 passed / 0 failed**（文档测试 0）；`cargo fmt --manifest-path axum-h3/Cargo.toml -- --check` 通过；
+     `cargo clippy --offline --manifest-path axum-h3/Cargo.toml --lib --tests` 退出 0（仅上游 `PeerAcceptor::accept`
+     既有 `type_complexity` 提示）；根包 `cargo check --offline`、`cargo clippy --offline`、
+     `cargo fmt -p smartdns -- --check` 通过；根包全量 `cargo test --offline` 为
+     **812 passed / 6 failed / 4 ignored**（6 条均为任务给定的已知基线偶发失败）。
+
 **除此之外与上游逐字节相同** —— 想核对时，拿同版本 `.crate` 解包后与本目录 diff 即可
 （`curl -sSL https://static.crates.io/crates/axum-h3/axum-h3-0.0.6.crate | tar -xzO axum-h3-0.0.6/src/lib.rs`）。
 

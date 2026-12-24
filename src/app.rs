@@ -44,6 +44,7 @@ impl App {
                     cache: RwLock::const_new(None),
                     uptime: Instant::now(),
                     loaded_at: RwLock::const_new(Instant::now()),
+                    loaded_at_wall: RwLock::new(chrono::Local::now()),
                     active_queries: Default::default(),
                     bind_retry: Default::default(),
                     guard: AppGuard,
@@ -122,6 +123,7 @@ impl App {
         self.update_middleware_handler().await;
         self.update_listeners().await;
         *self.loaded_at.write().await = Instant::now();
+        *self.loaded_at_wall.write().await = chrono::Local::now();
         log::info!("configuration reloaded");
         Ok(())
     }
@@ -199,6 +201,11 @@ impl App {
     pub async fn loaded_at(&self) -> Duration {
         let now = Instant::now();
         now.duration_since(*self.loaded_at.read().await)
+    }
+
+    /// 编号 101：最近一次配置加载的墙上时间点（供管理接口展示）。
+    pub async fn loaded_at_wall(&self) -> chrono::DateTime<chrono::Local> {
+        *self.loaded_at_wall.read().await
     }
 
     pub fn uptime(&self) -> Duration {
@@ -581,6 +588,7 @@ pub struct AppState {
     cache: RwLock<Option<Arc<DnsCache>>>,
     uptime: Instant,
     loaded_at: RwLock<Instant>,
+    loaded_at_wall: RwLock<chrono::DateTime<chrono::Local>>,
     active_queries: AtomicUsize,
     /// 🔐 P1-10：绑定失败、正在自动重试的监听（键 = 那个绑不上的绑定配置）。
     /// 这是"开机时端口被占了一下就永久不开门"的自愈机制的核心状态。

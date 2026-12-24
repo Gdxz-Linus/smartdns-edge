@@ -405,12 +405,8 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError> for NameServerMid
         // 这样 Dualstack 和 Cache 拿到的就是天然合规的包裹，倒计时完美生效！
         if let Ok(ref mut res) = actual_result {
             // 🌟 提取 rr-ttl (如果配置了，它拥有最高统治权)
-            // 📌 乙类：中间那档（组级）由 `ctx.rr_ttl()` 负责（组级 > 全局）
-            let rr_ttl = ctx
-                .domain_rule
-                .get(|r| r.rr_ttl)
-                .map(|i| i as u32)
-                .or_else(|| ctx.rr_ttl().map(|i| i as u32));
+            // 📌 乙类：`ctx.effective_rr_ttl()` 统一负责「域名规则 > 组级 > 全局」。
+            let rr_ttl = ctx.effective_rr_ttl().map(|i| i as u32);
 
             let rr_ttl_min = ctx
                 .domain_rule

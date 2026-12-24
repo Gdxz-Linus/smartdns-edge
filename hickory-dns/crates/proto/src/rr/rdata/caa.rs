@@ -551,8 +551,8 @@ fn read_tag(decoder: &mut BinDecoder<'_>, len: Restrict<u8>) -> ProtoResult<Stri
 /// writes out the tag in binary form to the buffer, returning the number of bytes written
 fn emit_tag(buf: &mut [u8], tag: &str) -> ProtoResult<u8> {
     let len = tag.len();
-    if len > u8::MAX as usize {
-        return Err(format!("CAA property too long: {len}").into());
+    if !(1..=15).contains(&len) {
+        return Err(format!("CAA tag length out of bounds, 1-15: {len}").into());
     }
     if buf.len() < len {
         return Err(format!(
@@ -700,15 +700,23 @@ impl RecordData for CAA {
     }
 }
 
-// FIXME: this needs to be verified to be correct, add tests...
 impl fmt::Display for CAA {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        let raw_value = String::from_utf8_lossy(&self.raw_value);
+        let mut escaped = String::new();
+        for ch in raw_value.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                other => escaped.push(other),
+            }
+        }
+
         write!(
             f,
-            "{flags} {tag} \"{value}\"",
+            "{flags} {tag} \"{escaped}\"",
             flags = self.flags(),
-            tag = &self.raw_tag,
-            value = String::from_utf8_lossy(&self.raw_value)
+            tag = &self.raw_tag
         )
     }
 }
@@ -1095,5 +1103,31 @@ mod tests {
             caa.emit(&mut BinEncoder::new(&mut encoded)).unwrap();
             assert_eq!(original.as_slice(), &encoded);
         }
+    }
+
+    #[test]
+    fn test_emit_tag_length_bounds() {
+        let valid_tag = b"abcxyzABCXYZ019";
+        let mut buf = [0u8; 255];
+        assert_eq!(
+            emit_tag(&mut buf, str::from_utf8(valid_tag).unwrap()).unwrap(),
+            15
+        );
+        assert_eq!(&buf[..15], valid_tag);
+
+        let mut buf = [0u8; 255];
+        assert!(emit_tag(&mut buf, "").is_err());
+        assert!(emit_tag(&mut buf, "0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn test_display_escapes_value() {
+        let caa = CAA {
+            issuer_critical: false,
+            reserved_flags: 0,
+            raw_tag: "issue".to_string(),
+            raw_value: "a\"b\\c汉字".as_bytes().to_vec(),
+        };
+        assert_eq!(caa.to_string(), r#"0 issue "a\"b\\c汉字""#);
     }
 }

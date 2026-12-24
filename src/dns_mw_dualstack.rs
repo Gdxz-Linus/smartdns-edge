@@ -158,10 +158,10 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         let speed_check_off =
             should_skip_speed_race(ctx.server_opts.no_speed_check(), &speed_check_mode);
 
+        // 编号 57：入口 `!query_type.is_ip_addr()` 已挡住其它类型，走到这里只剩 A / AAAA。
         let that_type = match query_type {
             A => AAAA,
-            AAAA => A,
-            typ => typ,
+            _ => A,
         };
 
         // 🌟 原汁原味的并发分裂：强行克隆兄弟类型，用 join! 缝合平行宇宙
@@ -213,14 +213,9 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         };
 
         let (aaaa_resp_ref, a_resp_ref) = match query_type {
-            AAAA => (&this_resp, &that_resp),
             A => (&that_resp, &this_resp),
-            other => {
-                // 🔐 P0-2：本中间件只做 A/AAAA 双栈选择；遇到别的类型直接旁路
-                // （原样返回本次查询对应的响应），不 panic。
-                crate::log::warn!("dualstack: unexpected record type {other:?}, bypass");
-                return Ok(this_resp);
-            }
+            // 同上：只可能是 AAAA
+            _ => (&this_resp, &that_resp),
         };
 
         let mut aaaa_blocked = false;

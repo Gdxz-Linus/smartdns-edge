@@ -5,10 +5,7 @@ use std::sync::LazyLock;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{
-        AddressRule, Domain,
-        parser::{ConfigFile, ConfigItem, ConfigLine},
-    },
+    config::{AddressRule, Domain, parser::ConfigItem},
     third_ext::serde_str,
 };
 
@@ -128,22 +125,20 @@ async fn list(State(state): State<Arc<ServeState>>) -> Json<DataListPayload<Sour
     // 重载后 managed 规则也在里面，会重复出现；P2-11 实测发现的修正）
     if let Some(path) = cfg.conf_file()
         && let Ok(text) = tokio::fs::read_to_string(path).await
-        && let Ok((_, config)) = ConfigFile::parse(&text)
     {
         let managed_domains: std::collections::HashSet<_> =
             rules.iter().map(|r| r.rule.domain.clone()).collect();
-        for line in config.iter() {
-            if let ConfigLine::Config {
-                config: ConfigItem::Address(rule),
-                ..
-            } = line
-                && !managed_domains.contains(&rule.domain)
-            {
-                rules.push(SourcedAddressRule {
-                    source: AddressRuleSource::Main,
-                    rule: rule.clone(),
-                });
-            }
+        // 编号 102：逐行解析，坏行只计数、不截断后面的 address 规则。
+        let (main_rules, skipped) = collect_main_address_rules(&text, &managed_domains);
+        rules.extend(main_rules.into_iter().map(|rule| SourcedAddressRule {
+            source: AddressRuleSource::Main,
+            rule,
+        }));
+        if skipped > 0 {
+            crate::log::warn!(
+                "{}: {skipped} line(s) could not be parsed and were skipped in the address listing",
+                path.display()
+            );
         }
     }
 
@@ -404,6 +399,38 @@ fn split_lines_keep_endings(text: &str) -> Vec<&str> {
         out.push(&text[start..]);
     }
     out
+}
+
+/// 编号 102：逐行解析主配置里的 address 规则。
+///
+/// 返回 `(规则列表, 无法解析或未完整消费的行数)`。遇到无法识别的行时不会截断后面的规则；
+/// 认得出的其它配置项（`server` / `rr-ttl` / `group-begin` …）正常跳过，不计坏行。
+/// `parse_config` 对无法识别的行可能以 `space0` 零消费返回 `Ok((原文本, None))`，
+/// 所以必须同时要求 `leftover` 为空，不能只把 `Err` 算作坏行。
+fn collect_main_address_rules(
+    text: &str,
+    managed_domains: &std::collections::HashSet<Domain>,
+) -> (Vec<AddressRule>, usize) {
+    let mut rules = Vec::new();
+    let mut skipped = 0usize;
+    for line in split_lines_keep_endings(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        match crate::config::parser::parse_config(trimmed) {
+            Ok((leftover, Some(ConfigItem::Address(rule)))) if leftover.trim().is_empty() => {
+                if !managed_domains.contains(&rule.domain) {
+                    rules.push(rule);
+                }
+            }
+            // 认得出的是别的配置项，整行已解析完，正常跳过、不计坏行。
+            Ok((leftover, _)) if leftover.trim().is_empty() => {}
+            // 编号 102：认不出的行或未消费完的行计入 skipped，但不打断后续规则收集。
+            Ok(_) | Err(_) => skipped += 1,
+        }
+    }
+    (rules, skipped)
 }
 
 /// 判断一行是不是 address 规则，且域名等于 `domain`。
@@ -781,5 +808,33 @@ mod tests {
                 "{line:?} 不应被识别为 a.test 的 address 规则"
             );
         }
+    }
+
+    /// 编号 102：主配置里出现无法识别的行时，不能截断它后面的 address 规则。
+    #[test]
+    fn main_config_unknown_line_does_not_truncate_later_address_rules() {
+        let text = "this-is-not-a-real-directive foo bar\n\
+                    rr-ttl 60\n\
+                    address /x.test/1.1.1.1\n";
+        let managed_domains = std::collections::HashSet::new();
+        let (rules, skipped) = collect_main_address_rules(text, &managed_domains);
+
+        assert_eq!(skipped, 1, "只有无法识别的行计入坏行，已知配置项不计");
+        assert_eq!(rules.len(), 1, "坏行之后的 address 规则仍应被收集");
+        assert_eq!(rules[0].domain, "x.test".parse::<Domain>().unwrap());
+    }
+
+    /// 编号 102：已在 managed 来源列出的域名，不再从主配置重复列出。
+    #[test]
+    fn main_config_skips_domains_already_listed_as_managed() {
+        let text = "address /dup.test/1.1.1.1\n\
+                    address /main.test/2.2.2.2\n";
+        let mut managed_domains = std::collections::HashSet::new();
+        managed_domains.insert("dup.test".parse::<Domain>().unwrap());
+        let (rules, skipped) = collect_main_address_rules(text, &managed_domains);
+
+        assert_eq!(skipped, 0);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].domain, "main.test".parse::<Domain>().unwrap());
     }
 }

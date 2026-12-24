@@ -97,56 +97,15 @@ impl DnsAuditMiddleware {
                     _ = flush_interval.tick() => {
                         if !buf.is_empty() {
                             let records_to_write = std::mem::replace(&mut buf, Vec::with_capacity(BUF_SIZE));
-
-                            // 🌟 核心修复 1：把 block_in_place 替换为 spawn_blocking。
-                            // 相当于给写磁盘开辟了一条专属的“系统辅道”，绝不霸占 Tokio 的高速主干道！
-                            // 利用 Rust 的 Move 语义将文件句柄带进辅道，写完再带出来，完美绕过借用检查。
-                            //
-                            // 🔐 问题 53-②：**不能 `.await.unwrap()`**。
-                            // `spawn_blocking` 的任务一旦 panic（磁盘满、I/O 错误等），
-                            // `JoinHandle` 会返回 `Err(JoinError)`；原来那个 `.unwrap()` 会让
-                            // **整个审计后台循环当场 panic 退出** ⇒ 审计功能**永久失效**，
-                            // 而且只在日志里留下一片沉默（审计本来就是"出事了要看的东西"）。
-                            // 现在改为：拿不到句柄就**重建一个**继续用，并明确告警 ——
-                            // 一次 I/O 故障不该让审计彻底停摆。
-                            // 先取出路径：闭包 `move` 会把 `audit_file` 整个搬走，
-                            // 而 panic 分支需要用它**重新打开**（句柄被辅道任务带走、拿不回来）。
-                            let audit_path = audit_file.as_ref().map(|file| file.path().to_path_buf());
-                            let audit_file_for_task = audit_file.take();
-                            match tokio::task::spawn_blocking(move || {
-                                let mut audit_file = audit_file_for_task;
-                                if syslog {
-                                    // 🔐 Q8：改送系统日志（C 版 `audit.c:145-166` 也是"送 syslog 就不写文件"）
-                                    write_audit_to_syslog(&records_to_write, console);
-                                } else if let Some(ref mut file) = audit_file {
-                                    if let Err(err) = record_audit_to_file(file, &records_to_write, console) {
-                                        warn!("log audit failed {}", err);
-                                    }
-                                } else if console {
-                                    for record in &records_to_write {
-                                        println!("{record}");
-                                    }
-                                }
-                                audit_file // 活干完了，把文件句柄交还给主循环
-                            }).await {
-                                Ok(f) => audit_file = f,
-                                Err(join_err) => {
-                                    // 辅道任务 panic 了：句柄被它带走，只能重新打开一个。
-                                    // 如实告警（这是"审计可能缺了几行"的信号，必须看得见）。
-                                    crate::log::error!(
-                                        "the audit writer task panicked ({join_err}); \
-                                         reopening the audit file and continuing"
-                                    );
-                                    if let Some(audit_path) = &audit_path {
-                                        audit_file = Some(MappedFile::open(
-                                            audit_path,
-                                            audit_size,
-                                            Some(audit_num),
-                                            mode,
-                                        ));
-                                    }
-                                }
-                            }
+                            flush_audit_records(
+                                &mut audit_file,
+                                records_to_write,
+                                audit_size,
+                                audit_num,
+                                mode,
+                                console,
+                                syslog,
+                            ).await;
                         }
                     }
                     msg = audit_rx.recv() => {
@@ -155,45 +114,34 @@ impl DnsAuditMiddleware {
                                 buf.push(audit);
                                 if buf.len() >= BUF_SIZE {
                                     let records_to_write = std::mem::replace(&mut buf, Vec::with_capacity(BUF_SIZE));
-
-                                    // 🌟 核心修复 2：同上，转移至系统辅道执行磁盘 I/O
-                                    // 🔐 问题 53-②：同样**不能 unwrap**（理由见上一处）。
-                                    let audit_path = audit_file.as_ref().map(|file| file.path().to_path_buf());
-                                    let audit_file_for_task = audit_file.take();
-                                    match tokio::task::spawn_blocking(move || {
-                                        let mut audit_file = audit_file_for_task;
-                                        if syslog {
-                                            write_audit_to_syslog(&records_to_write, console);
-                                        } else if let Some(ref mut file) = audit_file {
-                                            if let Err(err) = record_audit_to_file(file, &records_to_write, console) {
-                                                warn!("log audit failed {}", err);
-                                            }
-                                        } else if console {
-                                            for record in &records_to_write {
-                                                println!("{record}");
-                                            }
-                                        }
-                                        audit_file
-                                    }).await {
-                                        Ok(f) => audit_file = f,
-                                        Err(join_err) => {
-                                            crate::log::error!(
-                                                "the audit writer task panicked ({join_err}); \
-                                                 reopening the audit file and continuing"
-                                            );
-                                            if let Some(audit_path) = &audit_path {
-                                                audit_file = Some(MappedFile::open(
-                                                    audit_path,
-                                                    audit_size,
-                                                    Some(audit_num),
-                                                    mode,
-                                                ));
-                                            }
-                                        }
-                                    }
+                                    flush_audit_records(
+                                        &mut audit_file,
+                                        records_to_write,
+                                        audit_size,
+                                        audit_num,
+                                        mode,
+                                        console,
+                                        syslog,
+                                    ).await;
                                 }
                             }
-                            None => break, // 通道关闭，安全退出
+                            None => {
+                                // 编号 81：发送端全部 drop 后，缓冲里可能还剩最后不足 BUF_SIZE 条记录；
+                                // 先刷盘再退出，避免优雅关闭 / 配置重载时丢尾部审计。
+                                if !buf.is_empty() {
+                                    let records_to_write = std::mem::replace(&mut buf, Vec::with_capacity(BUF_SIZE));
+                                    flush_audit_records(
+                                        &mut audit_file,
+                                        records_to_write,
+                                        audit_size,
+                                        audit_num,
+                                        mode,
+                                        console,
+                                        syslog,
+                                    ).await;
+                                }
+                                break; // 通道关闭，安全退出
+                            }
                         }
                     }
                 }
@@ -369,6 +317,65 @@ fn record_audit_to_file(
     Ok(())
 }
 
+/// 编号 81：把一批审计记录交给 `spawn_blocking` 写盘，并在写盘任务 panic 时重建文件句柄。
+///
+/// 定时刷新、缓冲满与通道关闭三条路径共用同一实现，保证关闭前也能刷出尾部记录。
+async fn flush_audit_records(
+    audit_file: &mut Option<MappedFile>,
+    records_to_write: Vec<DnsAuditRecord>,
+    audit_size: u64,
+    audit_num: usize,
+    mode: Option<u32>,
+    console: bool,
+    syslog: bool,
+) {
+    // 先取出路径：闭包 `move` 会把 `audit_file` 整个搬走，
+    // 而 panic 分支需要用它重新打开（句柄被辅道任务带走、拿不回来）。
+    let audit_path = audit_file.as_ref().map(|file| file.path().to_path_buf());
+    let audit_file_for_task = audit_file.take();
+
+    // 🌟 核心修复 1：把 block_in_place 替换为 spawn_blocking。
+    // 相当于给写磁盘开辟了一条专属的“系统辅道”，绝不霸占 Tokio 的高速主干道！
+    // 利用 Rust 的 Move 语义将文件句柄带进辅道，写完再带出来，完美绕过借用检查。
+    //
+    // 🔐 问题 53-②：**不能 `.await.unwrap()`**。
+    // `spawn_blocking` 的任务一旦 panic（磁盘满、I/O 错误等），
+    // `JoinHandle` 会返回 `Err(JoinError)`；原来那个 `.unwrap()` 会让
+    // **整个审计后台循环当场 panic 退出** ⇒ 审计功能**永久失效**，
+    // 而且只在日志里留下一片沉默（审计本来就是"出事了要看的东西"）。
+    // 现在改为：拿不到句柄就**重建一个**继续用，并明确告警 ——
+    // 一次 I/O 故障不该让审计彻底停摆。
+    *audit_file = match tokio::task::spawn_blocking(move || {
+        let mut audit_file = audit_file_for_task;
+        if syslog {
+            // 🔐 Q8：改送系统日志（C 版 `audit.c:145-166` 也是"送 syslog 就不写文件"）
+            write_audit_to_syslog(&records_to_write, console);
+        } else if let Some(ref mut file) = audit_file {
+            if let Err(err) = record_audit_to_file(file, &records_to_write, console) {
+                warn!("log audit failed {}", err);
+            }
+        } else if console {
+            for record in &records_to_write {
+                println!("{record}");
+            }
+        }
+        audit_file // 活干完了，把文件句柄交还给主循环
+    })
+    .await
+    {
+        Ok(f) => f,
+        Err(join_err) => {
+            // 辅道任务 panic 了：句柄被它带走，只能重新打开一个。
+            // 如实告警（这是"审计可能缺了几行"的信号，必须看得见）。
+            crate::log::error!(
+                "the audit writer task panicked ({join_err}); reopening the audit file and continuing"
+            );
+            audit_path
+                .map(|audit_path| MappedFile::open(audit_path, audit_size, Some(audit_num), mode))
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use crate::libdns::proto::op::Query;
@@ -401,6 +408,57 @@ mod tests {
 
         middleware.audit_sender.send(audit).await.unwrap();
         tokio::time::sleep(Duration::from_millis(3100)).await;
+    }
+
+    /// 编号 81：审计通道关闭前，缓冲里不足 BUF_SIZE 条的记录必须先刷盘再退出。
+    #[tokio::test]
+    async fn channel_close_flushes_buffered_audit_records() {
+        let path = std::env::temp_dir().join(format!(
+            "smartdns-audit-close-{}-{}.log",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let middleware =
+            DnsAuditMiddleware::new(Some(path.clone()), 1 << 20, 1, None, false, false);
+        let query = Query::query(
+            Name::from_str("close-flush.example").unwrap(),
+            RecordType::A,
+        );
+        let audit = DnsAuditRecord {
+            id: 11,
+            date: Local::now(),
+            client: "127.0.0.1".to_string(),
+            query: query.clone(),
+            result: Ok(DnsResponse::from_rdata(
+                query,
+                RData::A("93.184.216.34".parse().unwrap()),
+            )),
+            elapsed: Duration::from_millis(10),
+            speed: Duration::from_millis(11),
+            lookup_source: LookupFrom::Server("default".to_string()),
+        };
+
+        middleware.audit_sender.send(audit).await.unwrap();
+        // 丢弃 middleware 会关闭发送端；后台循环收到 None 后必须先刷掉缓冲中的这 1 条记录。
+        drop(middleware);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&path)
+                .is_ok_and(|content| content.contains("close-flush.example"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "审计通道关闭后，缓冲中的尾部记录未落盘"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

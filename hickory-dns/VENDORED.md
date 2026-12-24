@@ -435,3 +435,36 @@ grep -rlP '[\x{4e00}-\x{9fff}]' hickory-dns/crates/
 - **新增/更新单测**：`xfer::retry_dns_handle::test::test_busy_retry_has_cooldown` 更新为验证前 64 次 poll 仍处于冷却 Pending、持续 Busy 在有限次 poll 内返回 `Err(Busy)`，并覆盖 `attempts=0` 边界；新增 `caching_client::tests::test_first_response_respects_positive_ttl_bounds`（positive max=60 / min=30 与 `valid_until`）、`caching_client::tests::test_cname_lookup_preserves_original_query`（返回与缓存均保留原始查询）、`name_server::connection_provider::tests::test_tls_config_for_dot_preserves_sni`（`enable_sni` true/false 原样传递，`#[cfg(feature = "__tls")]`）。
 - **主程序不走到**：全仓业务代码无 hickory `Resolver`、`CachingClient`、`RetryDnsHandle`、`NameServerPool` 引用；主程序 DNS 客户端是 `src/dns_client.rs` 的 `NameServerGroup` 与 `src/libdns/custom/connection_provider.rs`，本批只影响 hickory 高层 API。
 - **上游对照**（按方案文档对照 hickory 0.26.4）：编号 153 上游 Busy 仍不扣尝试次数；编号 166 上游仍返回链尾 `Lookup::query()`；编号 169 上游仍强制 `enable_sni = false`；编号 165 上游已使用 `clamp_positive_ttls` 语义，本批对本副本就地补齐。四条均就地修，不升级上游。
+
+### 4.20 源码审查 A 档 P2 第 11 批 · 名称与记录类型（2026-12-24，编号 177/179/180/182/183/185）
+
+**文件**：`crates/resolver/src/system_conf/windows.rs`、`crates/proto/src/rr/domain/name.rs`、`crates/proto/src/rr/record_type.rs`、`crates/proto/src/rr/resource.rs`、`crates/proto/src/rr/record_data.rs`、`src/api/serve_dns.rs`
+
+- **编号 177**：Windows `read_system_conf` 的搜索后缀与主域改为逐项解析，坏项 `tracing::warn!` 后跳过（主域退回 `Name::root()`）；`get_search_list()` / `get_domain()` 的 IO 错误仍整体向上返回。抽出 `parse_search_list` / `parse_domain` 并补单测。
+- **编号 179**：`Name::from_encoded_str` 在循环结束后要求状态回到 `ParseState::Label`，末尾未终结的转义（`foo\`、`foo\1`、`foo\12`）返回错误；空串与合法转义保持原行为。DoH JSON 视图抽 `validate_query_name`，缺失、空串或纯空白 `name` 回 400。
+- **编号 180**：`RecordType::FromStr` 补齐 `IXFR`、`OPT`、`ZERO`（大小写不敏感），与 `From<u16>` / `Display` 对齐；补充小写解析测试并纳入既有往返测试表。
+- **编号 182**：`Record::Ord` 删除 TTL 比较项，与 `PartialEq`（RFC 2136 口径，排除 TTL）契约一致；新增仅 TTL 不同的记录相等与 `cmp == Equal` 测试。
+- **编号 183**：`RData::Display` 的 `OPT` 分支改为按 RFC 3597 §5 输出 `\# <长度> <十六进制>`（通过 `OPT::emit` 取 RDATA 字节），不再返回 `fmt::Error` 导致 `to_string()` panic；空 OPT 与带一项 option 的 OPT 均补单测。
+- **编号 185**：`parse_arpa_name` 对没有地址标签的裸 `in-addr.arpa.` / `ip6.arpa.` 返回错误，不再产出 `0.0.0.0/0` 被 `local_ptr` 误判为私网；正常 v4/v6 反向名与前导零解析不变。
+- **验证**：`cargo test --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto`＝218 过 / 0 败，另 47 条 doc test 全过；`... -p hickory-resolver system_conf::windows::tests`＝2 过 / 0 败；根仓库 `cargo test --offline --no-fail-fast`＝813 过 / 6 败 / 4 ignored，6 败全部为任务说明列出的已知偶发基线（ping 三条、`dns_client::tests::test_nameserver_https_resolve`、`dns_mw_ns::tests::test_edns_client_subnet`、`infra::mapped_file::tests::burst_writes_account_for_every_line`）；`api::serve_dns::` 定向 16 过 / 0 败；`cargo check --offline`、`cargo clippy --offline`、`cargo fmt -p smartdns -- --check` 均退出码 0。
+
+### 4.21 剩余 P3 第 8 批 · 源码审查 A 档 P2 第 12 批 · 内嵌库 hickory rdata 编解码（2026-12-24，编号 195/196/197/198/200/202/204/205）
+
+**文件**：`crates/proto/src/rr/rdata/svcb.rs`、`crates/proto/src/rr/rdata/caa.rs`、`crates/proto/src/rr/rdata/cert.rs`、`crates/proto/src/rr/rdata/opt.rs`
+
+- **编号 195**：`SvcParamValue::read` 对非空 `no-default-alpn` 的错误文案由 `Alpn expects at least one value` 改为 `NoDefaultAlpn must not have a value`；`Alpn::read` 的空表文案保留不动。新增单测 `no_default_alpn_rejects_non_empty_value`（非空报错含正确文案，空值成功）。
+- **编号 196**：`SVCB::read_data` 在 `while remainder_len >= 4` 循环结束后要求 `remainder_len == 0`，1–3 字节无法组成 SvcParam 的残渣返回错误。新增单测 `svcb_read_data_rejects_trailing_partial_svc_param`（合法数据通过，追加 1/2/3 字节均报错）。
+- **编号 197**：`Mandatory::fmt`、`Alpn::fmt`、`IpHint::fmt`、`Unknown::fmt` 去掉尾逗号；新增 `write_char_string_escaped`，`Alpn` 转义 `\` → `\\`、`,` → `\,`，`Unknown` 在引号内转义 `\` → `\\`、`"` → `\"`（引号内逗号不转义），对 `String::from_utf8_lossy` 结果按 `.chars()` 处理。新增单测 `svcb_display_lists_have_no_trailing_commas` 与 `svcb_display_escapes_character_strings`。本批仅改呈现端，未改 `serialize/txt` 解析端。
+- **编号 198**：`caa.rs` 的 `emit_tag` 写端校验由 `> u8::MAX` 收紧为 `1..=15`，越界返回 `CAA tag length out of bounds, 1-15: {len}`，与 `read_tag` 一致；`tag_buf` 容量保持 `[0u8; 255]`。新增单测 `test_emit_tag_length_bounds`（15 字节通过，0/16 字节报错）。
+- **编号 200**：`CAA::Display` 先按字符转义 `\` → `\\`、`"` → `\"`，再包引号，多字节字符保持完整。新增单测 `test_display_escapes_value`（含 `"`、`\`、汉字；原有 `test_to_string` 的无特殊字符输出不变）。
+- **编号 202**：CERT `Algorithm::from` 补 `123..=251 => Reserved(algorithm)` 与 `255 => Reserved(algorithm)`，并删除不再可达的 `_` 分支；18–22、24–122 仍为 `Unassigned`，252–254 不变，`From<Algorithm> for u8` 未改。新增单测 `test_algorithm_reserved_ranges`。
+- **编号 204**：`ClientSubnet::try_from(&[u8])` 在 `Self::read` 后校验 `decoder.is_empty()`，尾部字节返回 `ClientSubnet has N trailing byte(s)`。新增单测 `test_client_subnet_try_from_rejects_trailing_bytes`（正常 7 字节通过，追加 1 字节报错）。
+- **编号 205**：`EdnsOption::len()` 的 `Unknown` 改为 `u16::try_from(data.len()).unwrap_or(u16::MAX)` 饱和；`OPT::emit` 在写 code/length 前按真实载荷长度校验 `Unknown`、`NSID`、`Subnet` 及 `__dnssec` 的 `DAU` 全部分支，超 `u16::MAX` 返回 `ProtoError` 且不写截断长度。新增单测 `test_edns_option_len_saturates_and_emit_rejects_oversized_payload`（65535/65536 均饱和为 65535，65536 载荷 emit 报 `payload too large` 且不写字节）。
+- **验证**：
+  - `cargo test --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto`＝227 过 / 0 败；另 47 条 doc test 全过。
+  - `cargo test --offline`（根包）＝813 过 / 6 败 / 4 ignored；6 败均为任务说明列出的已知基线（`infra::ping` 三条、`dns_client::tests::test_nameserver_https_resolve`、`dns_mw_ns::tests::test_edns_client_subnet`、`infra::mapped_file::tests::burst_writes_account_for_every_line`），无新增失败。
+  - `cargo check --offline`、`cargo clippy --offline`、`cargo fmt -p smartdns -- --check` 均退出码 0。
+  - `cargo check --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto --features dnssec-ring` 退出码 0（核对 `__dnssec` 的 `DAU` 分支编译）。
+- **跨项/边界核实（本批未改）**：
+  - 205×183：上一批 183 的 `RData::Display`（`record_data.rs`）对 `OPT` 调用 `opt.emit`，本批 205 让 >65535 字节的 `Unknown` 载荷在 `emit` 返回错误；实测程序化构造的超长 `RData::OPT` 调 `to_string()` 会因 `fmt::Error` panic（线上报文/配置解析得到的 OPT 长度受 16 位约束，不受影响）。`record_data.rs` 不在本批允许文件内，未改。
+  - 197 文本解析端：非默认 `text-parsing` 特性下实测既有 `zone_lex::lex_test::escape` 失败（`a\Aa` 解析成 `aa`，原因是 `zone_lex.rs` 非引号 CharData `\` 分支与 `escape_seq` 重复消费字符）；该特性未在主工程启用，且 `zone_lex.rs` / `rdata_parsers/svcb.rs` 不在本批允许改动范围，故本次只修呈现输出，不对端到端文本往返作保证。
