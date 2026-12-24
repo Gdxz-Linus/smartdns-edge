@@ -6,7 +6,6 @@
 
 use std::{
     fmt::Debug,
-    io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     string::FromUtf8Error,
 };
@@ -466,19 +465,6 @@ pub enum AddrKind {
 }
 
 impl AddrKind {
-    const MAX_SIZE: usize = 1 // atyp
-        + 1 // domain len
-        + 255 // domain
-        + 2; // port
-
-    // FIXME: until ToSocketAddrs is allowed to implement
-    fn to_socket_addr(&self) -> String {
-        match self {
-            AddrKind::Ip(addr) => addr.to_string(),
-            AddrKind::Domain(domain, port) => format!("{}:{}", domain, port),
-        }
-    }
-
     fn size(&self) -> usize {
         1 + // atyp
             2 + // port
@@ -749,21 +735,6 @@ where
         (self.stream, self.socket)
     }
 
-    async fn write_request(buf: &[u8], addr: AddrKind) -> Result<(Vec<u8>, usize)> {
-        let header_size = Self::get_header_size(addr.size());
-        let bytes = Vec::with_capacity(header_size + buf.len());
-
-        let mut cursor = Cursor::new(bytes);
-        cursor.write_reserved().await?;
-        cursor.write_reserved().await?;
-        cursor.write_fragment_id().await?;
-        cursor.write_target_addr(&addr).await?;
-        cursor.write_all(buf).await?;
-
-        let bytes = cursor.into_inner();
-        Ok((bytes, header_size))
-    }
-
     // ======= 🌟 下面是为 smartdns 同步轮询机制补充的底层方法 =======
 
     /// 把 SOCKS5 头部写进 `bytes`，返回写入了多少字节。
@@ -1026,9 +997,6 @@ where
         std::future::poll_fn(|cx| self.poll_recv_from(cx, buf)).await
     }
 
-    fn get_buf_size(addr_size: usize, buf_len: usize) -> usize {
-        Self::get_header_size(addr_size) + buf_len
-    }
     #[inline]
     fn get_header_size(addr_size: usize) -> usize {
         2 // reserved

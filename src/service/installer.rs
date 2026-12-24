@@ -32,6 +32,14 @@ impl Installer {
             items: Default::default(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn uninstall_strategy_of(&self, path: &Path) -> Option<&UninstallStrategy> {
+        self.items
+            .iter()
+            .find(|item| item.path.as_path() == path)
+            .map(|item| &item.options.uninstall_strategy)
+    }
 }
 
 #[derive(Debug)]
@@ -234,6 +242,21 @@ impl From<(PathBuf, PathBuf)> for InstallItem {
             path: dest,
             file: Some(src.into()),
             options: Default::default(),
+        }
+    }
+}
+
+/// 编号 110：`install_current_exe_to` 用 —— 二进制文件在 `service uninstall` 时**保留**，
+/// 只有 `--purge` 才删除（与 CLI 的 `--purge` 文案一致）。
+impl From<(PathBuf, PathBuf, UninstallStrategy)> for InstallItem {
+    fn from((src, dest, strategy): (PathBuf, PathBuf, UninstallStrategy)) -> Self {
+        Self {
+            path: dest,
+            file: Some(src.into()),
+            options: InstallOptions {
+                uninstall_strategy: strategy,
+                ..Default::default()
+            },
         }
     }
 }
@@ -604,5 +627,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&file_path);
+    }
+
+    /// 编号 110：显式 `Keep` 策略的二进制在普通 `service uninstall` 后必须保留，
+    /// 只有 `--purge` 才删除。
+    #[test]
+    fn keep_strategy_preserves_binary_on_plain_uninstall() {
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let src = std::env::temp_dir().join(format!("smartdns-installer-keep-src-{suffix}"));
+        let dest = std::env::temp_dir().join(format!("smartdns-installer-keep-dest-{suffix}"));
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&src, b"binary-content").unwrap();
+        assert!(!dest.exists());
+
+        let installer = Installer::builder()
+            .add_item((src.clone(), dest.clone(), UninstallStrategy::Keep))
+            .build();
+        installer.install().unwrap();
+        assert!(dest.exists(), "install() 应把二进制复制到目标路径");
+
+        installer.uninstall(false).unwrap();
+        assert!(
+            dest.exists(),
+            "编号 110：Keep 策略在普通 uninstall(false) 后必须保留二进制"
+        );
+
+        installer.uninstall(true).unwrap();
+        assert!(!dest.exists(), "--purge 必须仍能删除二进制");
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 编号 110 反向保护：不带策略的 `(src, dest)` 必须继续走默认 `Remove`，
+    /// 不能把全局默认值改成 `Keep`，否则服务单元 / init 脚本 / plist 会残留。
+    #[test]
+    fn default_strategy_still_removes_on_plain_uninstall() {
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let src = std::env::temp_dir().join(format!("smartdns-installer-remove-src-{suffix}"));
+        let dest = std::env::temp_dir().join(format!("smartdns-installer-remove-dest-{suffix}"));
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&src, b"unit-file-content").unwrap();
+        assert!(!dest.exists());
+
+        let installer = Installer::builder()
+            .add_item((src.clone(), dest.clone()))
+            .build();
+        installer.install().unwrap();
+        assert!(dest.exists());
+
+        installer.uninstall(false).unwrap();
+        assert!(
+            !dest.exists(),
+            "默认策略必须仍是 Remove：普通 uninstall(false) 应删除服务文件"
+        );
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
     }
 }

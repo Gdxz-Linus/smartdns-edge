@@ -3,6 +3,7 @@
 //!
 //! ref: https://rtc.datacentric.sg/docs/service.html
 
+use self::installer::UninstallStrategy;
 use self::{installer::InstallerBuilder, service_manager::ServiceManager};
 use cfg_if::cfg_if;
 use std::{env, path::Path};
@@ -89,7 +90,9 @@ impl InstallerBuilder {
             env::current_exe().unwrap_or_else(|e| panic!("failed to get current exe path: {e}"));
 
         if current_exe != cmd_path {
-            self.add_item((current_exe, cmd_path))
+            // 编号 110：普通 `service uninstall` 只摘服务与系统文件，**保留**二进制；
+            // 只有 `--purge`（`Installer::uninstall(true)`）才连它一起删。
+            self.add_item((current_exe, cmd_path.to_path_buf(), UninstallStrategy::Keep))
         } else {
             self
         }
@@ -155,6 +158,32 @@ mod brew_tests {
         assert!(
             source.contains(".without_pre_install_uninstall()"),
             "brew 服务定义必须调用 without_pre_install_uninstall()，否则 service install 会先 brew uninstall 掉自己"
+        );
+    }
+}
+
+#[cfg(test)]
+mod install_current_exe_tests {
+    use super::installer::{Installer, UninstallStrategy};
+
+    #[test]
+    fn install_current_exe_to_marks_binary_as_keep() {
+        let target = std::env::temp_dir().join(format!(
+            "smartdns-test-{}-install-current-exe",
+            std::process::id()
+        ));
+        assert_ne!(
+            std::env::current_exe().unwrap(),
+            target,
+            "测试目标路径不能等于当前可执行文件"
+        );
+
+        let installer = Installer::builder().install_current_exe_to(&target).build();
+
+        assert_eq!(
+            installer.uninstall_strategy_of(&target),
+            Some(&UninstallStrategy::Keep),
+            "install_current_exe_to 添加的二进制项必须使用 Keep，普通卸载不得删除"
         );
     }
 }

@@ -120,6 +120,25 @@ fn main() -> windows_service::Result<()> {
     Ok(())
 }
 
+/// 编号 10：降权失败这类「启动中途必须退出」的路径，先做完退出收尾再退出：
+/// 清掉 PID 文件内容（`ProcessGuard::drop`）、把日志队列排空，然后再以 `code` 退出。
+/// 直接 `process::exit` 会跳过这两步：PID 文件残留本次进程号，且告警日志可能还在缓冲里没落盘
+/// （用户恰恰看不到告诉它原因的那条日志）。
+fn exit_after_cleanup(
+    pid_guard: &mut Option<crate::infra::process_guard::ProcessGuard>,
+    code: i32,
+) -> ! {
+    drop(pid_guard.take());
+    let (flushed, total) = crate::infra::mapped_file::flush_all(std::time::Duration::from_secs(2));
+    if flushed < total {
+        eprintln!(
+            "[smartdns] WARN: only {flushed}/{total} log writer(s) were flushed before exit; \
+             some log lines may be missing."
+        );
+    }
+    std::process::exit(code)
+}
+
 impl Cli {
     #[inline]
     pub fn run(self) {
@@ -139,6 +158,9 @@ impl Cli {
         } else {
             log::Level::INFO
         };
+
+        // 编号 11：兼容模式是否未带 `-f`，必须在 `match self.command` 移动 self 之前取出。
+        let compat_no_foreground = self.compat_no_foreground;
 
         match self.command {
             Commands::Run {
@@ -167,7 +189,10 @@ impl Cli {
                 }
 
                 // 🌟 核心修复 2：重命名进程锁为 _pid_guard，恢复防多开保护！
-                let _pid_guard = match crate::infra::process_guard::create(&pid_path) {
+                // 编号 10：降权失败时要通过 `take()` 提前 drop guard 清理 PID；非 Linux 不执行
+                // 该分支，避免 `unused_mut` 告警。
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut _pid_guard = match crate::infra::process_guard::create(&pid_path) {
                     Ok(guard) => Some(guard),
                     // 🔐「顺手修」：PID 读不到时**不再报 "PID 0"**（那是编出来的，见 process_guard.rs）。
                     Err(ProcessGuardError::AlreadyRunning(Some(id))) => {
@@ -231,6 +256,12 @@ impl Cli {
                     );
                 }
 
+                // 编号 11：兼容模式未带 `-f` 的告警必须等全局日志 dispatch 装好后才能发出，
+                // 否则会像原来那样在 tracing 初始化前被丢弃（用户完全看不到）。
+                if compat_no_foreground {
+                    warn!("not support running as a daemon, run foreground instead.");
+                }
+
                 // 此时日志系统已完美交接，这几十行配置摘要将一字不漏印入硬盘文件！
                 cfg.summary();
 
@@ -275,10 +306,20 @@ impl Cli {
                                     "cannot switch to user `{user}`: {err}; refusing to keep running as root. \
                                      Check the `user` line in your configuration (or remove it to use the built-in default)."
                                 );
-                                std::process::exit(1);
+                                exit_after_cleanup(&mut _pid_guard, 1);
                             }
                         }
-                        None => run_user::try_drop_privs(),
+                        None => {
+                            if let Err(err) = run_user::try_drop_privs() {
+                                log::error!(
+                                    "failed to drop privileges to `{}:{}`: {err}; \
+                                     refusing to keep running as root",
+                                    run_user::DEFAULT_USER,
+                                    run_user::DEFAULT_GROUP
+                                );
+                                exit_after_cleanup(&mut _pid_guard, 1);
+                            }
+                        }
                     }
                 }
                 app::serve(cfg);
@@ -851,16 +892,12 @@ mod run_user {
         switch_user(username, groupname, &caps)
     }
 
-    pub fn try_drop_privs() {
-        if let Err(err) = with(DEFAULT_USER, Some(DEFAULT_GROUP)) {
-            // 🔐 编号 48：原来只记一条 error 就继续以 root 运行 —— 降权是安全边界，
-            // 失败后静默继续等于安全措施形同虚设。这里改为直接退出。
-            log::error!(
-                "failed to drop privileges to `{DEFAULT_USER}:{DEFAULT_GROUP}`: {err}; \
-                 refusing to keep running as root"
-            );
-            std::process::exit(1);
-        }
+    /// 尝试降权到内置默认用户/组。
+    ///
+    /// 编号 10：失败后的收尾（清 PID、排空日志）只能由持有 `ProcessGuard` 的
+    /// `Cli::run` 完成，所以这里返回错误，不在模块内部直接 `process::exit`。
+    pub fn try_drop_privs() -> io::Result<()> {
+        with(DEFAULT_USER, Some(DEFAULT_GROUP))
     }
 
     /// 🔐 解析「即将降权到哪个用户/组」，但**不真的降权**。

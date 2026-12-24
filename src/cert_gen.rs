@@ -223,6 +223,28 @@ pub fn validity_days_to_i64(days: u64) -> i64 {
     }
 }
 
+/// 编号 8：服务器证书的**最终生效**有效期天数。
+///
+/// 根 CA 的有效期固定 `ROOT_CA_VALIDITY_DAYS`（3650 天）；服务器证书若比签发它的 CA 还晚过期，
+/// 按 RFC 5280 §6.1.3 的路径校验客户端会判整条链无效（自签 HTTPS/DoH/DoQ 连不上），
+/// 所以这里先按 `bind-cert-validity-days` 的既有口径把原始值规范到 1..=36500（0 回退 390），
+/// 再把它夹到根 CA 的有效期，并告知用户。
+pub fn effective_server_validity_days(requested: Option<u64>) -> i64 {
+    let days = match requested {
+        Some(days) => validity_days_to_i64(days),
+        None => DEFAULT_VALIDITY_DAYS,
+    };
+    if days > ROOT_CA_VALIDITY_DAYS {
+        crate::log::warn!(
+            "bind-cert-validity-days is {days} days, longer than the root CA validity ({ROOT_CA_VALIDITY_DAYS} days); \
+             {ROOT_CA_VALIDITY_DAYS} days is applied so clients can verify the chain"
+        );
+        ROOT_CA_VALIDITY_DAYS
+    } else {
+        days
+    }
+}
+
 /// `bind-cert-generate` 三态语义的唯一判定出口。
 ///
 /// * `auto`（未配置，`None`）：证书与私钥路径**都**未配置时才生成；
@@ -284,7 +306,11 @@ pub fn generate_self_signed_chain(
         (kp, cert)
     };
 
-    let days = validity_days.unwrap_or(DEFAULT_VALIDITY_DAYS);
+    // 编号 8：夹取放在这里，保证任何调用方（包括监听侧兜底的生成路径）都绕不过。
+    // 参数仍是 `Option<i64>`（既有调用点已按 `validity_days_to_i64` 换算），
+    // 这里转回原始天数口径交给唯一生效函数重新校验并夹取。
+    let requested_days = validity_days.map(|days| u64::try_from(days).unwrap_or(0));
+    let days = effective_server_validity_days(requested_days);
     let server_kp = rcgen::KeyPair::generate().map_err(|e| format!("generate server key: {e}"))?;
     let local_domain = local_nis_domain();
     let server_cert = server_params(
@@ -394,7 +420,7 @@ pub fn ensure_cert_for_binds(
         if s.is_empty() { None } else { Some(s) }
     };
 
-    let validity_days = cfg.bind_cert_validity_days.map(validity_days_to_i64);
+    let validity_days = Some(effective_server_validity_days(cfg.bind_cert_validity_days));
     let append_san = if cfg.bind_cert_san.is_empty() {
         None
     } else {
@@ -486,6 +512,24 @@ mod validity_tests {
     fn validity_days_zero_falls_back_to_default() {
         assert_eq!(validity_days_to_i64(0), DEFAULT_VALIDITY_DAYS);
         assert_eq!(DEFAULT_VALIDITY_DAYS, 390);
+    }
+
+    /// 编号 8：服务器证书有效期不得超过根 CA（否则路径校验会判整条链无效）。
+    #[test]
+    fn server_validity_is_clamped_to_root_ca_validity() {
+        // 3650 以内原样
+        assert_eq!(effective_server_validity_days(Some(1)), 1);
+        assert_eq!(effective_server_validity_days(Some(390)), 390);
+        assert_eq!(effective_server_validity_days(Some(3650)), 3650);
+        // 超过根 CA 有效期 → 夹到 3650
+        assert_eq!(effective_server_validity_days(Some(5000)), 3650);
+        assert_eq!(effective_server_validity_days(Some(36500)), 3650);
+        assert_eq!(effective_server_validity_days(Some(36501)), 3650);
+        assert_eq!(effective_server_validity_days(Some(u64::MAX)), 3650);
+        // 0 → 回退默认 390（既有行为）
+        assert_eq!(effective_server_validity_days(Some(0)), 390);
+        // 未配置 → 默认 390
+        assert_eq!(effective_server_validity_days(None), 390);
     }
 }
 

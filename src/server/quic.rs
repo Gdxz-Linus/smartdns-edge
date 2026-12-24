@@ -201,7 +201,7 @@ pub fn serve(
                             }
                         };
 
-                        log::debug!("Received bytes {} from {src_addr} {bytes:?}", bytes.len());
+                        log::debug!("Received {} bytes from {src_addr}", bytes.len());
 
                         // 🔐 编号 65：RFC 9250 §4.2.1 — DoQ 上的 DNS 报文 Message ID 必须为 0。
                         // §4.3.3 把收到非 0 Message ID 列为协议错误。内嵌库的

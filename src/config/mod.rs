@@ -115,7 +115,6 @@ pub struct Config {
     /// 并打印出来（**代码里不再保留任何写死的默认口令**）。
     pub api_token: Option<String>,
 
-    /// dns server name, default is host namepub struct Config {
     /// dns server name, default is host name
     ///
     /// ```

@@ -1,15 +1,11 @@
 use std::net::IpAddr;
-use std::sync::LazyLock;
 use std::time::Duration;
-use tokio::sync::Semaphore;
-
-// 🌟 双栈测速专用限流关卡，保护系统底层不受 ICMP/TCP 测速风暴冲击
-static PING_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(1500));
 
 use futures::FutureExt;
 
 use crate::config::{SpeedCheckMode, SpeedCheckModeList};
 use crate::dns::*;
+use crate::dns_mw_ns::PING_SEMAPHORE;
 use crate::middleware::*;
 
 // 🌟 回归最原始的纯粹状态：没有 Mutex，没有 HashMap，没有频道！就是一个无状态的并发分发器！
@@ -52,9 +48,13 @@ impl Middleware<DnsContext, DnsRequest, DnsResponse, DnsError>
         //      缓存里的 AAAA 条目失去唯一的顺带刷新来源；
         //   ② 与 `dns_mw_addr` 的口径不一致：同一个开关，两处定义域不同。
         //
-        // 改回限定 AAAA 之后，A 查询恢复分裂；而分裂出来的那条 AAAA 兄弟查询**仍会**被
-        // 内层的 `dns_mw_addr` 换成 SOA（它自己就是 AAAA 查询，照旧命中那条守卫），
-        // 所以"别给客户端 AAAA"的意图**不受影响**。
+        // 改回限定 AAAA 之后，A 查询恢复分裂。装配顺序是 `AddressMiddleware` 在**外层**、
+        // 本中间件在**内层**（`app.rs` 里先 `with(AddressMiddleware)` 再
+        // `with(DnsDualStackIpSelectionMiddleware)`，而 `Next::run` 从栈首开始依次执行）。
+        // 所以 A 查询分裂出的 AAAA 兄弟查询走的是 `next`（内层），**不会**经过外层的
+        // `AddressMiddleware`、不会被换成 SOA；但它是"内部兄弟查询"，只进
+        // `ctx.extra_cache_records` 通道、不作为 A 查询的应答返回给客户端，
+        // 因此"客户端拿不到 AAAA"的意图仍然成立（缓存里那条 AAAA 也得到了正常维护）。
         // 🔐 问题 27-1：本中间件是做 A/AAAA **双栈选择**的，所以只有在
         // "本次查的就是 AAAA"时才让 `force-AAAA-SOA` 短路它。
         if should_bypass_for_force_aaaa_soa(query_type, ctx.force_aaaa_soa()) {
@@ -399,9 +399,14 @@ fn should_skip_speed_race(no_speed_check: bool, modes: &SpeedCheckModeList) -> b
 ///
 /// ## 限定 AAAA 之后，"别给客户端 AAAA"的意图**不受影响**
 ///
-/// A 查询恢复分裂后，那条 AAAA 兄弟查询会**自己**走到地址规则，
-/// 而它本身就是 AAAA 查询，照旧命中 `AAAA if ctx.force_aaaa_soa()` ⇒ 被换成 SOA。
-/// 也就是说：客户端**仍然拿不到 AAAA 的地址**，只是缓存里那条 AAAA 得到了正常维护。
+/// ⚠️ 装配顺序是 `AddressMiddleware` 在**外层**、本中间件在**内层**
+/// （`app.rs` 里先 `with(AddressMiddleware)` 再 `with(DnsDualStackIpSelectionMiddleware)`，
+/// 而 `Next::run` 从栈首开始依次执行）。
+///
+/// 所以 A 查询分裂出的那条 AAAA 兄弟查询走的是 `next`（内层），**不会**经过外层的
+/// `AddressMiddleware`、不会被换成 SOA；但它是"内部兄弟查询"，只进
+/// `ctx.extra_cache_records` 通道、不作为 A 查询的应答返回给客户端，
+/// 因此"客户端拿不到 AAAA"的意图仍然成立（缓存里那条 AAAA 也得到了正常维护）。
 ///
 /// 抽成纯函数是为了**可被单测钉住**（原先没有任何测试覆盖这条分支，
 /// 撤掉修复时全部测试照样通过 —— 已如实记录在《实施记录》）。
@@ -770,6 +775,21 @@ mod aligned_ttl_tests {
                 "开关没开时 {qt:?} 不该被旁路"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ping_semaphore_tests {
+    /// 编号 53：双栈与上游选 IP 必须共用同一份全局测速限流关卡。
+    #[test]
+    fn dualstack_reuses_the_same_ping_semaphore() {
+        assert!(
+            std::ptr::eq(
+                &*crate::dns_mw_ns::PING_SEMAPHORE as *const _,
+                &*super::PING_SEMAPHORE as *const _,
+            ),
+            "双栈测速与上游选 IP 必须引用同一份 PING_SEMAPHORE，不能再各自定义导致并发翻倍"
+        );
     }
 }
 

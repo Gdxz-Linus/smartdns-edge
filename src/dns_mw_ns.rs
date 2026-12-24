@@ -5,9 +5,10 @@ use std::sync::LazyLock;
 use std::{borrow::Borrow, net::IpAddr, time::Duration};
 use tokio::sync::Semaphore;
 
-// 🌟 全局测速限流关卡：最多并发 1500 个测速任务！
+// 🌟 全局唯一的测速限流关卡：最多并发 1500 个测速任务！
+// 上游选 IP 与双栈族对决共用同一份许可，总并发上限 1500。
 // 剩余的 548 个系统线程被死死锁住，专门留给日志和缓存落盘使用，防止 I/O 饿死。
-static PING_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(1500));
+pub(crate) static PING_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(1500));
 
 use crate::dns_client::{LookupOptions, NameServer};
 use crate::infra::ipset::{IpMap, IpSet};
@@ -585,6 +586,17 @@ async fn lookup_ip(
     }
 }
 
+/// 编号 54：`FastestResponse` 的「立刻返回」判据。
+///
+/// 与 `dns_client::is_conclusive` 同口径：只有未截断的 NoError 正牌答案才配立刻赢；
+/// 截断包只是半成品、不能抢先赢，照旧进入 `ok_tasks`，由 `best_fallback`
+///（`response_rank`）兜底。
+fn accept_immediately(response: &DnsResponse) -> bool {
+    response.response_code() == ResponseCode::NoError
+        && !response.answers().is_empty()
+        && !response.truncated()
+}
+
 /// 把一批服务器同时问出去，按既定的响应策略挑结果（原来的 `lookup_ip` 主体）
 async fn lookup_ip_with(
     servers: &[std::sync::Arc<NameServer>],
@@ -826,10 +838,12 @@ async fn lookup_ip_with(
 
                 match res {
                     Ok(response) => {
-                        let code = response.response_code();
                         // 🌟 核心修复 1：绝不轻信 NXDOMAIN！
-                        // 只有拿到真正的 NoError 且附带有效解答记录（如 IP 或 CNAME），才配得上“立刻抢答返回”！
-                        if code == ResponseCode::NoError && !response.answers().is_empty() {
+                        // 只有拿到真正的 NoError、附带有效解答记录（如 IP 或 CNAME）且未被截断，
+                        // 才配得上“立刻抢答返回”！与 `dns_client::is_conclusive` 同口径：
+                        // 截断包只是半成品，不能抢先赢；它照旧进 `ok_tasks` 走 `best_fallback`
+                        //（`response_rank`）兜底。
+                        if accept_immediately(&response) {
                             return Ok(response);
                         }
                         // 虚假的 NXDOMAIN、真实的 NoData 空包、或其他报错码，全部暂存冰柜，强行等候其他上游的交叉验证！
@@ -1505,6 +1519,64 @@ mod tests {
                 "同一规则组（{group:?}）必须得到相同的折叠键"
             );
         }
+    }
+
+    /// 构造编号 54 判据测试用的最小 `DnsResponse`。
+    fn accept_immediately_resp(
+        rcode: ResponseCode,
+        with_answer: bool,
+        truncated: bool,
+    ) -> DnsResponse {
+        use crate::libdns::proto::{
+            op::{Message, Query},
+            rr::{Name, RData, Record},
+        };
+
+        let name: Name = "example.test.".parse().unwrap();
+        let mut message = Message::query();
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        message.set_response_code(rcode);
+        message.set_truncated(truncated);
+        if with_answer {
+            message.add_answer(Record::from_rdata(
+                name,
+                300,
+                RData::A("192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap().into()),
+            ));
+        }
+        DnsResponse::from(message)
+    }
+
+    /// 编号 54：截断包只是半成品，不能立刻赢；完整的正牌答案才可以。
+    #[test]
+    fn accept_immediately_rejects_truncated_answer() {
+        let truncated = accept_immediately_resp(ResponseCode::NoError, true, true);
+        assert!(
+            !accept_immediately(&truncated),
+            "NoError + 有 answers + truncated=true 不能抢先返回"
+        );
+
+        let complete = accept_immediately_resp(ResponseCode::NoError, true, false);
+        assert!(
+            accept_immediately(&complete),
+            "NoError + 有 answers + 未截断应当立刻返回"
+        );
+    }
+
+    /// 编号 54：空答案与 NXDomain 同样不能走「立刻返回」判据。
+    #[test]
+    fn accept_immediately_rejects_empty_or_nxdomain_answer() {
+        let empty = accept_immediately_resp(ResponseCode::NoError, false, false);
+        assert!(
+            !accept_immediately(&empty),
+            "NoError 但 answers 为空时不能立刻返回"
+        );
+
+        let nxdomain = accept_immediately_resp(ResponseCode::NXDomain, true, false);
+        assert!(
+            !accept_immediately(&nxdomain),
+            "NXDomain 即使有 answers 也不能立刻返回"
+        );
     }
 }
 

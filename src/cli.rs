@@ -4,7 +4,7 @@ use clap_verbosity_flag::{InfoLevel, Verbosity};
 use std::ffi::OsString;
 use std::str::FromStr;
 
-use crate::log::{self, warn};
+use crate::log;
 #[cfg(feature = "resolve-cli")]
 use crate::resolver::ResolveCommand;
 
@@ -23,6 +23,57 @@ pub struct Cli {
 
     #[command(flatten)]
     verbose: Verbosity<LogLevelDefault>,
+
+    /// 编号 11：用 C 版兼容写法（不带 `-f`）启动时记下「未指定前台」，等日志系统装好后由
+    /// `Cli::run` 补打告警。原来在 `CompatibleCli::from` 里直接 `warn!`，那时 tracing 还没初始化，
+    /// 告警被丢弃。
+    #[arg(skip)]
+    pub compat_no_foreground: bool,
+}
+
+/// 编号 14：判断 argv 是否是一条 `resolve` 调用（允许全局选项写在 `resolve` 之前）。
+/// 返回 `Some(去掉全局选项后的 argv)` 表示应走 resolve 路径。
+#[cfg(feature = "resolve-cli")]
+fn split_resolve_args(args: &[String]) -> Option<Vec<String>> {
+    // 需要跳过的「带值全局选项」与「无值全局选项」。
+    // 兼容模式 `CompatibleCli` 认的是 -c/--conf、-p/--pid、-f/--foreground、
+    // -x/--verbose、-S；主 `Cli` 的全局参数是 Verbosity（-v/-q，无值），
+    // `run` 子命令还有 -d/--directory。这里按并集跳过。
+    const VALUE_OPTS: &[&str] = &["-c", "--conf", "-p", "--pid", "-d", "--directory"];
+    const FLAG_OPTS: &[&str] = &["-f", "--foreground", "-v", "-q", "-x", "--verbose", "-S"];
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        // 带值选项：分离形式（-c x）或 `=` 形式（--conf=x）
+        if VALUE_OPTS.contains(&arg.as_str()) {
+            i += 2; // 跳过选项与其值
+            continue;
+        }
+        if VALUE_OPTS.iter().any(|opt| {
+            arg.strip_prefix(*opt)
+                .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            i += 1;
+            continue;
+        }
+        if FLAG_OPTS.contains(&arg.as_str()) {
+            i += 1;
+            continue;
+        }
+
+        // 第一个非选项参数
+        if arg == "resolve" {
+            // 保留程序名 + resolve 及其后的全部参数：
+            // `ResolveCommand::try_parse_from` 会 skip(1) 并跳过 "resolve" 字面量。
+            let mut out = Vec::with_capacity(args.len() - i + 1);
+            out.push(args[0].clone());
+            out.extend_from_slice(&args[i..]);
+            return Some(out);
+        }
+        return None;
+    }
+    None
 }
 
 impl Cli {
@@ -36,12 +87,12 @@ impl Cli {
         {
             // 🌟 核心修复 3：强行拦截 smartdns resolve 命令，让它走原作者写的“高级解析器”，
             // 否则 clap 遇到 @8.8.8.8 这种 dig 语法会直接报错崩溃！
+            // 编号 14：全局选项可以写在 `resolve` 之前（如 `smartdns -c x.conf resolve ...`），
+            // 由 `split_resolve_args` 先剥掉全局选项再识别。
             let args: Vec<String> = std::env::args().collect();
-            if args.len() >= 2
-                && args[1] == "resolve"
-                && !args.contains(&"--help".to_string())
-                && !args.contains(&"-h".to_string())
-                && let Ok(resolve_command) = ResolveCommand::try_parse_from(args)
+            if !args.iter().any(|arg| arg == "--help" || arg == "-h")
+                && let Some(resolve_args) = split_resolve_args(&args)
+                && let Ok(resolve_command) = ResolveCommand::try_parse_from(resolve_args)
             {
                 return resolve_command.into();
             }
@@ -218,10 +269,6 @@ impl From<CompatibleCli> for Cli {
             segment_fault_signal: _,
         }: CompatibleCli,
     ) -> Self {
-        if !foreground {
-            warn!("not support running as a daemon, run foreground instead.")
-        }
-
         let verbose0 = if verbose {
             Verbosity::new(10, 0)
         } else {
@@ -234,6 +281,7 @@ impl From<CompatibleCli> for Cli {
                 directory: None,
             },
             verbose: verbose0,
+            compat_no_foreground: !foreground,
         }
     }
 }
@@ -244,6 +292,7 @@ impl From<ResolveCommand> for Cli {
         Self {
             command: Commands::Resolve(value),
             verbose: Default::default(),
+            compat_no_foreground: false,
         }
     }
 }
@@ -430,5 +479,105 @@ mod tests {
         ));
 
         assert_eq!(cli.log_level(), Some(log::Level::INFO));
+    }
+
+    /// 编号 11：兼容写法没带 `-f` 时只记标记，等日志系统装好后再告警；带 `-f` 不告警。
+    #[test]
+    fn compatible_cli_without_foreground_sets_the_warning_flag() {
+        let cli = CompatibleCli::try_parse_from(["smartdns", "-c", "x.conf"]).unwrap();
+        let cli: Cli = cli.into();
+        assert!(cli.compat_no_foreground);
+
+        let cli = CompatibleCli::try_parse_from(["smartdns", "-f", "-c", "x.conf"]).unwrap();
+        let cli: Cli = cli.into();
+        assert!(!cli.compat_no_foreground);
+
+        // 现代 `smartdns run` 不走兼容模式，不应打这条告警。
+        let cli = Cli::parse_from(["smartdns", "run", "-c", "x.conf"]);
+        assert!(!cli.compat_no_foreground);
+    }
+
+    /// 编号 14：全局选项写在 `resolve` 前也必须识别为 resolve，且不能误判参数值。
+    #[cfg(feature = "resolve-cli")]
+    #[test]
+    fn resolve_is_detected_even_when_global_options_come_first() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            split_resolve_args(&v(&["smartdns", "resolve", "a.test"])),
+            Some(v(&["smartdns", "resolve", "a.test"]))
+        );
+        assert_eq!(
+            split_resolve_args(&v(&[
+                "smartdns", "-c", "x.conf", "resolve", "@8.8.8.8", "a.test"
+            ])),
+            Some(v(&["smartdns", "resolve", "@8.8.8.8", "a.test"]))
+        );
+        assert_eq!(
+            split_resolve_args(&v(&["smartdns", "--conf=x.conf", "resolve", "a.test"])),
+            Some(v(&["smartdns", "resolve", "a.test"]))
+        );
+        assert_eq!(
+            split_resolve_args(&v(&[
+                "smartdns",
+                "--foreground",
+                "-f",
+                "-x",
+                "--verbose",
+                "-S",
+                "-v",
+                "-q",
+                "resolve",
+                "a.test"
+            ])),
+            Some(v(&["smartdns", "resolve", "a.test"]))
+        );
+        assert_eq!(
+            split_resolve_args(&v(&[
+                "smartdns",
+                "-p",
+                "smartdns.pid",
+                "-d",
+                "etc",
+                "resolve",
+                "a.test"
+            ])),
+            Some(v(&["smartdns", "resolve", "a.test"]))
+        );
+        assert_eq!(
+            split_resolve_args(&v(&[
+                "smartdns",
+                "--pid=smartdns.pid",
+                "--directory=etc",
+                "resolve",
+                "a.test"
+            ])),
+            Some(v(&["smartdns", "resolve", "a.test"]))
+        );
+
+        // 带值选项的值恰好叫 resolve（含 `=` 形式）时不能被误判。
+        assert!(split_resolve_args(&v(&["smartdns", "-c", "resolve", "run"])).is_none());
+        assert!(split_resolve_args(&v(&["smartdns", "--conf=resolve", "run"])).is_none());
+        assert!(split_resolve_args(&v(&["smartdns", "-p", "resolve", "run"])).is_none());
+        assert!(split_resolve_args(&v(&["smartdns", "-d", "resolve", "run"])).is_none());
+
+        // 其它子命令不受影响。
+        assert!(split_resolve_args(&v(&["smartdns", "test", "resolve"])).is_none());
+        assert!(split_resolve_args(&v(&["smartdns", "run", "-c", "x.conf"])).is_none());
+
+        // 交给 ResolveCommand 后确实能按 dig 语法解析（程序名 + resolve + 后续参数）。
+        let out = split_resolve_args(&v(&[
+            "smartdns",
+            "-c",
+            "x.conf",
+            "resolve",
+            "@8.8.8.8",
+            "example.com",
+            "a",
+        ]))
+        .expect("resolve must be detected");
+        let cmd = ResolveCommand::try_parse_from(out).expect("resolve args must parse");
+        assert_eq!(cmd.global_server(), Some("8.8.8.8"));
+        assert_eq!(cmd.domains().len(), 1);
     }
 }

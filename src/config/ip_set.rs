@@ -131,16 +131,42 @@ fn read_ip_set_file(file: &Path) -> Result<Vec<IpNet>> {
 }
 
 pub fn parse_ip_set_file(text: &str) -> impl Iterator<Item = IpNet> + '_ {
-    text.lines()
-        .filter_map(|line| Some(IpNet::parse(line.trim_start()).ok()?.1))
+    // 编号 28：行内除 IP/网段与 `#` 注释外的残内容一律按解析失败处理（原来是默默截断，
+    // 把 `2.3.4.5/16qwerty` 当成合法网段 `2.3.4.5/16` 加进集合）。告警限量，避免长脏名单刷屏。
+    let mut warned = 0usize;
+    text.lines().filter_map(move |line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let body = match line.split_once('#') {
+            Some((b, _)) => b.trim(),
+            None => line,
+        };
+        let parsed = IpNet::parse(body)
+            .ok()
+            .filter(|(rest, _)| rest.trim().is_empty());
+        match parsed {
+            Some((_, net)) => Some(net),
+            None => {
+                if warned < 10 {
+                    crate::log::warn!(
+                        "ip-set line `{line}` is not a valid IP or CIDR (trailing content or malformed) and is ignored"
+                    );
+                    warned += 1;
+                }
+                None
+            }
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 名单文本的解析规则：逐行取 IP / 网段，行内多余内容（如 `2.3.4.5/16qwerty`）截到网段为止，
-    /// 认不出来的行直接跳过。
+    /// 名单文本的解析规则：逐行取 IP / 网段，行内只允许网段 + 空白 + `#` 注释，
+    /// 其它残内容（如 `2.3.4.5/16qwerty`）与认不出来的行直接跳过。
     #[test]
     fn test_parse_ip_set_file() {
         let file = "
@@ -152,7 +178,17 @@ asdfghjkl
 
         let mut nets: Vec<String> = parse_ip_set_file(file).map(|net| net.to_string()).collect();
         nets.sort();
-        assert_eq!(nets, ["1.2.3.4/32", "2.3.4.5/16"]);
+        assert_eq!(nets, ["1.2.3.4/32"]);
+
+        let nets: Vec<String> = parse_ip_set_file("1.2.3.4 # office")
+            .map(|net| net.to_string())
+            .collect();
+        assert_eq!(nets, ["1.2.3.4/32"]);
+
+        let nets: Vec<String> = parse_ip_set_file("1.2.3.4 junk # x")
+            .map(|net| net.to_string())
+            .collect();
+        assert!(nets.is_empty());
     }
 
     /// 域名集合那套"带 `-interval` 的取用"语义对 IP 集合同样成立（共用 `set_cache`）。

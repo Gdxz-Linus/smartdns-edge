@@ -1,7 +1,7 @@
 use cfg_if::cfg_if;
 use ipnet::IpNet;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -1561,7 +1561,9 @@ pub struct RuntimeConfigBuilder {
     /// 供重复定义时指出真正的首次位置。
     rule_group_defined_lines: HashMap<String, Option<usize>>,
     loaded_files: HashSet<PathBuf>,
-    dirs: HashSet<PathBuf>,
+    /// 已加载配置文件的所在目录（`conf-file` 的目录）。用 `BTreeSet` 保证多目录同名文件时
+    /// 的回退顺序固定（按路径字典序），不再依赖 `HashSet` 的随机遍历顺序。
+    dirs: BTreeSet<PathBuf>,
     /// 🔐 问题 38（真机测试补漏）：加载期间发现的**致命配置错误**。
     ///
     /// 与普通告警的区别：这些错误会让 `build()` **直接失败**（`smartdns test` 会以
@@ -1655,9 +1657,13 @@ impl RuntimeConfigBuilder {
                     .drain(..)
                     .zip(self.rule_group_repeated.drain(..)),
             ) {
-                warn!(
-                    "group-begin \"{name}\" has no matching group-end; its rules stay active in group \"{name}\" (as if group-end were at end of configuration)"
-                );
+                // 编号 33：只有用户真的写过 `group-begin`（begin_line 为 Some）时才提示漏写
+                // `group-end`；懒建的 default 帧与 `conf-file -g` 帧的 begin_line 为 None。
+                if begin_line.is_some() {
+                    warn!(
+                        "group-begin \"{name}\" has no matching group-end; its rules stay active in group \"{name}\" (as if group-end were at end of configuration)"
+                    );
+                }
                 if is_repeated {
                     continue;
                 }
@@ -1784,9 +1790,30 @@ impl RuntimeConfigBuilder {
         let ip_alias = Arc::new(IpMap::from_iter(ip_alias_entries));
 
         for rule in self.rule_groups.values_mut() {
-            if !rule.cnames.is_empty() {
-                rule.cnames.dedup_by(|a, b| a.domain == b.domain);
+            if rule.cnames.is_empty() {
+                continue;
             }
+            // 编号 34：同域名的 cname 规则只保留最后一条（与消费侧「后写覆盖」一致），
+            // 并提示用户重复了。原实现用 `dedup_by`，只去相邻重复且保留第一条。
+            let mut last_index: HashMap<Domain, usize> = HashMap::new();
+            let mut counts: HashMap<Domain, usize> = HashMap::new();
+            for (idx, item) in rule.cnames.iter().enumerate() {
+                last_index.insert(item.domain.clone(), idx);
+                *counts.entry(item.domain.clone()).or_insert(0) += 1;
+            }
+            for (domain, count) in counts.iter() {
+                if *count > 1 {
+                    warn!(
+                        "duplicate cname rule for domain \"{domain}\" defined {count} times; the last one wins and the earlier ones are ignored"
+                    );
+                }
+            }
+            let mut idx = 0usize;
+            rule.cnames.retain(|item| {
+                let keep = last_index.get(&item.domain) == Some(&idx);
+                idx += 1;
+                keep
+            });
         }
 
         let mut domain_sets: HashMap<String, HashSet<WildcardName>> = HashMap::new();
@@ -3217,10 +3244,14 @@ fn resolve_filepath<P: AsRef<Path>>(
 fn detect_broken_proxy_credential(line: &str) -> Option<String> {
     use std::str::FromStr;
 
+    const KEYWORD: &str = "proxy-server";
     let trimmed = line.trim_start();
+    // 编号 43：解析器用 `tag_no_case("proxy-server")`（大小写不敏感、只认连字符写法），
+    // 这里必须与它同一口径：大写关键字要认，下划线的 `proxy_server` 不认。
     let rest = trimmed
-        .strip_prefix("proxy-server")
-        .or_else(|| trimmed.strip_prefix("proxy_server"))?;
+        .get(..KEYWORD.len())
+        .filter(|head| head.eq_ignore_ascii_case(KEYWORD))
+        .and_then(|_| trimmed.get(KEYWORD.len()..))?;
 
     // 关键字后面必须跟空白，避免把 `proxy-server-xyz` 之类也当成命中
     if !rest.starts_with([' ', '\t']) {
@@ -3661,6 +3692,61 @@ mod tests {
                 .is_some(),
             "未闭合组的规则必须照常生效（对齐 C 版不收口的行为）"
         );
+    }
+
+    /// 编号 33：没有任何 `group-begin` 的普通配置会懒建 `default` 栈帧收规则，
+    /// 该内部帧没有 `group-begin` 行号，不得误报缺少 `group-end`。
+    #[test]
+    fn config_without_group_begin_does_not_warn_missing_group_end() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let result = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with("address /a.test/1.2.3.4")
+                .build()
+        });
+        assert!(result.is_ok(), "正常配置应当能构建");
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            !warnings
+                .iter()
+                .any(|message| message.contains("has no matching group-end")),
+            "没有写过 group-begin 的配置不得产生缺 group-end 告警，实际: {warnings:?}"
+        );
+    }
+
+    /// 编号 33：真实写过 `group-begin` 却漏掉 `group-end` 时，告警必须继续出现并点名组名。
+    #[test]
+    fn explicit_unclosed_group_begin_still_warns() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-unclosed-group-warn-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(&conf, "group-begin office\naddress /a.test/1.2.3.4\n").unwrap();
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let result = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with_conf_dir(&dir)
+                .with_conf_file(&conf)
+                .build()
+        });
+        assert!(result.is_ok(), "未闭合组仍应照常构建（规则保持生效）");
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            warnings.iter().any(|message| {
+                message.contains("has no matching group-end") && message.contains("office")
+            }),
+            "显式未闭合的 group-begin 必须告警并点名 group，实际: {warnings:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 嵌套组：默认继承外层（与 C 版一致）；`-inherit parent` 是显式写法
@@ -4202,6 +4288,44 @@ mod tests {
             !resolved.to_string_lossy().contains("other"),
             "不得回退到 other/a.conf，实际解析为 {resolved:?}"
         );
+    }
+
+    /// 编号 42：按文件名到已加载配置目录回退时，多个同名文件必须固定按路径字典序选择，
+    /// 不能依赖 `HashSet` 的随机遍历顺序。
+    #[test]
+    fn conf_file_directory_fallback_uses_deterministic_path_order() {
+        let root = std::env::temp_dir().join(format!("smartdns-dirs-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_name = unique_name("dirs-order");
+        std::fs::write(dir_a.join(&file_name), "").unwrap();
+        std::fs::write(dir_b.join(&file_name), "").unwrap();
+
+        let mut builder = RuntimeConfig::builder();
+        // 故意反序插入：结果仍须由路径字典序决定。
+        builder.dirs.insert(dir_b.clone());
+        builder.dirs.insert(dir_a.clone());
+
+        assert_eq!(
+            builder.dirs.iter().cloned().collect::<Vec<_>>(),
+            vec![dir_a.clone(), dir_b.clone()],
+            "已加载配置目录必须按路径字典序保存"
+        );
+        assert_eq!(
+            builder.resolve_conf_filepath(&file_name),
+            dir_a.join(&file_name),
+            "conf-file 短名回退必须命中路径字典序在前的目录"
+        );
+        assert_eq!(
+            builder.resolve_filepath(&file_name),
+            dir_a.join(&file_name),
+            "普通文件短名回退也必须命中路径字典序在前的目录"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 🔐 编号 33：`client-rules` 引用一个从未 `group-begin` 定义的组名，
@@ -4769,6 +4893,115 @@ mod tests {
             .build()
             .unwrap();
         assert!(!plain.has_cname_rules());
+    }
+
+    /// 编号 34：相邻重复的 `cname` 规则必须保留最后一条（与消费侧覆盖顺序一致）并告警。
+    #[test]
+    fn cname_adjacent_duplicates_keep_last_and_warn() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let cfg = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with("cname /a.test/ first.example")
+                .with("cname /a.test/ second.example")
+                .build()
+                .unwrap()
+        });
+
+        let cnames = &cfg.rule_group(DEFAULT_GROUP).cnames;
+        assert_eq!(cnames.len(), 1, "同一域名只能保留一条 cname 规则");
+        assert!(
+            matches!(
+                &cnames[0].config,
+                Ignorable::Value(name) if name.to_string().contains("second.example")
+            ),
+            "相邻重复时必须保留最后一条，实际: {:?}",
+            cnames[0].config
+        );
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            warnings.iter().any(|message| {
+                message.contains("duplicate cname rule")
+                    && message.contains("a.test")
+                    && message.contains("2 times")
+            }),
+            "重复 cname 必须告警并点名域名与次数，实际: {warnings:?}"
+        );
+    }
+
+    /// 编号 34：被其他域名隔开的重复也要保留最后一条，且不影响其余域名与相对顺序。
+    #[test]
+    fn cname_separated_duplicates_keep_last_and_preserve_other_domains() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let cfg = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with("cname /a.test/ first.example")
+                .with("cname /b.test/ other.example")
+                .with("cname /a.test/ second.example")
+                .build()
+                .unwrap()
+        });
+
+        let cnames = &cfg.rule_group(DEFAULT_GROUP).cnames;
+        assert_eq!(cnames.len(), 2, "a.test 应去重为一条，b.test 仍保留");
+        let find = |needle: &str| {
+            cnames
+                .iter()
+                .find(|rule| rule.domain.to_string().contains(needle))
+                .unwrap_or_else(|| panic!("缺少域名 {needle}，实际: {cnames:?}"))
+        };
+        assert!(
+            matches!(
+                &find("a.test").config,
+                Ignorable::Value(name) if name.to_string().contains("second.example")
+            ),
+            "隔开的重复也必须保留最后一条，实际: {:?}",
+            find("a.test").config
+        );
+        assert!(
+            matches!(
+                &find("b.test").config,
+                Ignorable::Value(name) if name.to_string().contains("other.example")
+            ),
+            "其他域名不能被去重误删，实际: {:?}",
+            find("b.test").config
+        );
+
+        let warnings = warnings.lock().unwrap();
+        let duplicate_warnings = warnings
+            .iter()
+            .filter(|message| message.contains("duplicate cname rule"))
+            .count();
+        assert_eq!(
+            duplicate_warnings, 1,
+            "一个重复域名只应告警一次，实际: {warnings:?}"
+        );
+    }
+
+    /// 编号 34：不同域名各写一条时全部保留，且不产生重复告警。
+    #[test]
+    fn distinct_cname_domains_do_not_warn() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let cfg = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with("cname /a.test/ first.example")
+                .with("cname /b.test/ other.example")
+                .build()
+                .unwrap()
+        });
+
+        assert_eq!(cfg.rule_group(DEFAULT_GROUP).cnames.len(), 2);
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            !warnings
+                .iter()
+                .any(|message| message.contains("duplicate cname rule")),
+            "不同域名不应触发重复告警，实际: {warnings:?}"
+        );
     }
 
     #[test]
@@ -6016,6 +6249,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编号 43：半写凭据检测必须和解析器同口径 —— 关键字大小写不敏感。
+    #[test]
+    fn broken_proxy_credential_detection_is_case_insensitive() {
+        let err = match RuntimeConfig::builder()
+            .with("PROXY-SERVER socks5://:onlypassword@127.0.0.1:1080 -name bad")
+            .build()
+        {
+            Ok(_) => panic!("大写 PROXY-SERVER 的半写凭据也必须触发致命配置错误"),
+            Err(err) => err,
+        };
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("password but no username"),
+            "错误信息应说明缺的是用户名，实际: {shown}"
+        );
+        assert!(
+            !shown.contains("onlypassword"),
+            "错误信息绝不能包含口令，实际: {shown}"
+        );
+    }
+
+    /// 编号 43：解析器不认 `proxy_server`（下划线），半写凭据检测也不能误把它升级为致命错误。
+    #[test]
+    fn proxy_server_underscore_does_not_trigger_broken_credential_error() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Dispatch::new(WarningCapture(warnings.clone()));
+        let result = with_default(&dispatch, || {
+            RuntimeConfig::builder()
+                .with("proxy_server socks5://:onlypassword@127.0.0.1:1080 -name bad")
+                .build()
+        });
+        if let Err(err) = result {
+            panic!("下划线写法只应告警忽略，不应报半写凭据致命错误: {err:#}");
+        }
+
+        let warnings = warnings.lock().unwrap();
+        assert!(
+            warnings.iter().any(|message| {
+                message.contains("unrecognised configuration line")
+                    && message.contains("proxy_server")
+            }),
+            "下划线写法应留下未识别行告警，实际: {warnings:?}"
+        );
     }
 
     /// 🔐 问题 38 的**反向保护**：三种合法写法都必须照常通过 —— 不能收紧过头。
