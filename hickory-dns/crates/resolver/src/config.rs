@@ -464,10 +464,6 @@ pub struct ResolverOpts {
     /// Number of retries after lookup failure before giving up. Defaults to 2
     #[cfg_attr(feature = "serde", serde(default = "default_attempts"))]
     pub attempts: usize,
-    /// Validate the names in the response, not implemented don't really see the point unless you need to support
-    ///  badly configured DNS
-    #[cfg_attr(feature = "serde", serde(default = "default_check_names"))]
-    pub check_names: bool,
     /// Enable edns, for larger records
     pub edns0: bool,
     /// Use DNSSEC to validate the request
@@ -514,6 +510,8 @@ pub struct ResolverOpts {
     #[cfg_attr(feature = "serde", serde(default = "default_preserve_intermediates"))]
     pub preserve_intermediates: bool,
     /// Try queries over TCP if they fail over UDP.
+    ///
+    /// 未实现：本副本没有读取该字段的代码（上游 0.26.4 同样如此，仅保留字段以兼容配置）。
     pub try_tcp_on_error: bool,
     /// The server ordering strategy that the resolver should use.
     pub server_ordering_strategy: ServerOrderingStrategy,
@@ -568,7 +566,6 @@ impl Default for ResolverOpts {
             ndots: default_ndots(),
             timeout: default_timeout(),
             attempts: default_attempts(),
-            check_names: default_check_names(),
             edns0: false,
             #[cfg(feature = "__dnssec")]
             validate: false,
@@ -607,10 +604,6 @@ fn default_timeout() -> Duration {
 
 fn default_attempts() -> usize {
     2
-}
-
-fn default_check_names() -> bool {
-    true
 }
 
 fn default_cache_size() -> u64 {
@@ -684,8 +677,10 @@ pub enum ResolveHosts {
     Always,
     /// The DNS will always be queried.
     Never,
-    /// Use local resolver configurations only when this resolver is not used in
-    /// a DNS forwarder. This is the default.
+    /// Read the system hosts file (same behavior as [`ResolveHosts::Always`] in this copy).
+    ///
+    /// 上游文档称「仅在本解析器不用于 DNS 转发器时使用 hosts」，但本副本与上游 0.26.4
+    /// 的实现里都没有「是否转发器」这个上下文，`Auto` 与 `Always` 走同一条路径。
     #[default]
     Auto,
 }
@@ -901,7 +896,6 @@ mod tests {
         assert_eq!(code.ndots, json.ndots);
         assert_eq!(code.timeout, json.timeout);
         assert_eq!(code.attempts, json.attempts);
-        assert_eq!(code.check_names, json.check_names);
         assert_eq!(code.edns0, json.edns0);
         assert_eq!(code.validate, json.validate);
         assert_eq!(code.ip_strategy, json.ip_strategy);

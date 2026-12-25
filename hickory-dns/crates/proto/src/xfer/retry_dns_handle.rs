@@ -185,7 +185,9 @@ mod test {
             }
 
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            Box::new(once(err(ProtoError::from("last retry set to fail"))))
+            // 编号 162：字符串错误属于确定性失败，不再重试；改用可重试的 Timeout
+            // 保持该测试对重试语义的覆盖。
+            Box::new(once(err(ProtoError::from(ProtoErrorKind::Timeout))))
         }
     }
 
@@ -279,5 +281,36 @@ mod test {
         );
         let test1 = DnsRequest::from(Message::query());
         assert!(block_on(client.send(test1).first_answer()).is_err());
+    }
+
+    #[test]
+    fn test_should_retry_whitelist() {
+        for kind in [
+            ProtoErrorKind::Busy,
+            ProtoErrorKind::Timeout,
+            ProtoErrorKind::Timer,
+            ProtoErrorKind::Io(Arc::new(std::io::Error::other("io"))),
+            ProtoErrorKind::Poisoned,
+        ] {
+            let err = ProtoError::from(kind);
+            assert!(err.should_retry(), "应重试: {err:?}");
+        }
+
+        for kind in [
+            ProtoErrorKind::NoConnections,
+            ProtoErrorKind::NoRecordsFound(NoRecords::new(
+                Query::default(),
+                ResponseCode::NXDomain,
+            )),
+            ProtoErrorKind::Msg("deterministic".into()),
+            ProtoErrorKind::Message("deterministic"),
+            ProtoErrorKind::BadQueryCount(2),
+            ProtoErrorKind::RequestRefused,
+            ProtoErrorKind::QueryCaseMismatch,
+            ProtoErrorKind::UnknownRecordTypeValue(1),
+        ] {
+            let err = ProtoError::from(kind);
+            assert!(!err.should_retry(), "不应重试: {err:?}");
+        }
     }
 }

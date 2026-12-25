@@ -465,7 +465,13 @@ impl<P: ConnectionProvider> ResolverBuilder<P> {
         let client_cache = CachingClient::with_cache(cache, either, options.preserve_intermediates);
 
         let hosts = Arc::new(match options.use_hosts_file {
-            ResolveHosts::Always | ResolveHosts::Auto => Hosts::from_system().unwrap_or_default(),
+            ResolveHosts::Always | ResolveHosts::Auto => match Hosts::from_system() {
+                Ok(hosts) => hosts,
+                Err(err) => {
+                    tracing::warn!("failed to read the system hosts file: {err}");
+                    Hosts::default()
+                }
+            },
             ResolveHosts::Never => Hosts::default(),
         });
 

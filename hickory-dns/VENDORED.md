@@ -468,3 +468,23 @@ grep -rlP '[\x{4e00}-\x{9fff}]' hickory-dns/crates/
 - **跨项/边界核实（本批未改）**：
   - 205×183：上一批 183 的 `RData::Display`（`record_data.rs`）对 `OPT` 调用 `opt.emit`，本批 205 让 >65535 字节的 `Unknown` 载荷在 `emit` 返回错误；实测程序化构造的超长 `RData::OPT` 调 `to_string()` 会因 `fmt::Error` panic（线上报文/配置解析得到的 OPT 长度受 16 位约束，不受影响）。`record_data.rs` 不在本批允许文件内，未改。
   - 197 文本解析端：非默认 `text-parsing` 特性下实测既有 `zone_lex::lex_test::escape` 失败（`a\Aa` 解析成 `aa`，原因是 `zone_lex.rs` 非引号 CharData `\` 分支与 `escape_seq` 重复消费字符）；该特性未在主工程启用，且 `zone_lex.rs` / `rdata_parsers/svcb.rs` 不在本批允许改动范围，故本次只修呈现输出，不对端到端文本往返作保证。
+
+### 4.22 非用户场景 B 档第 3 批 · 内嵌库 hickory（2026-12-25，编号 156/162/171/172/174/176）
+
+**文件**：`crates/proto/src/h3/h3_server.rs`、`crates/proto/src/error.rs`、`crates/proto/src/xfer/retry_dns_handle.rs`、`crates/resolver/src/name_server/name_server_pool.rs`、`crates/resolver/src/config.rs`、`crates/resolver/src/resolver.rs`、`crates/resolver/src/lookup.rs`
+
+- **编号 156**：`H3Server::with_socket` 的 `with_protocol_versions(...).expect(...)` 与 `QuicServerConfig::try_from(config).unwrap()` 改为 `.map_err(ProtoError::from)?`；TLS/QUIC 配置异常返回 `ProtoError`，不再 panic。
+- **编号 162**：`ProtoError::should_retry()` 由黑名单改为瞬时错误白名单（`Busy | Timeout | Timer | Io(_) | Poisoned`；`Io` 仅在 `std` 下加入，保留 no_std 编译）；`NoConnections`、`NoRecordsFound`、`Msg`/`Message`、格式/参数/取消/被拒/缓冲区超限/未知类型等确定性失败不再重试。同步把 `retry_dns_handle` 的 `test_retry` 桩错误由字符串改为 `Timeout`，并新增 `test_should_retry_whitelist` 覆盖白名单与确定性错误反例。
+- **编号 171**：`name_server_pool.rs` 的 `try_send` 增加 `last_truncated: Option<DnsResponse>` 槽位，`process_res` 截断分支保存原应答而非仅写入字符串错误；只有最终走到无其它上游可试的 `return Err(err)` 前才交回最近一次截断应答（TCP 回落与 busy 退避路径不变）。新增 `test_truncated_only_udp_returns_response`（全 UDP 返回 TC=1 应答）与 `test_truncated_udp_falls_back_to_tcp`（有 TCP 时仍走 TCP 回落）。
+- **编号 172**：按上游 0.26.4 删除 `ResolverOpts::check_names` 字段、`default_check_names` 默认函数、`ResolverOpts::default()` 赋值及 `default_opts` 断言；保留 `try_tcp_on_error` 并在文档注释标明当前副本/上游均无读取点。全仓核查无其它引用。
+- **编号 174**：`ResolverBuilder::build` 在 `Hosts::from_system()` 失败时打 `tracing::warn!` 后降级为空 hosts（`Always`/`Auto` 同一路径，`Never` 不变）；同步修正 `ResolveHosts::Auto` 文档，说明本副本与上游 0.26.4 均无“是否转发器”上下文。
+- **编号 176**：`Lookup::extend_records` 按追加记录的最小 TTL 计算候选截止时间，仅在更早时收紧 `valid_until`（不延长；空列表不变）。新增 `test_extend_records_tightens_valid_until`，覆盖短 TTL 收紧、长 TTL 不延长与空列表边界。
+- **主程序不走到**：本批仍均在 hickory 高层/H3 API 路径，主程序 DNS 客户端不经过这些接口（与 4.21 同判据）。
+- **验证**：
+  - `cargo test --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto`＝228 过 / 0 败，另 47 条 doc test 全过（新增 `test_should_retry_whitelist`）。
+  - `cargo check --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto --features h3-ring` 退出码 0（156）。
+  - `cargo check --offline --manifest-path hickory-dns/Cargo.toml -p hickory-proto --no-default-features` 退出码 0（仅既有 `RetrySendStream` dead_code 警告，见 4.5）。
+  - 宿主 Windows：`cargo test --offline --manifest-path hickory-dns/Cargo.toml -p hickory-resolver`＝**63 过 / 0 败 / 2 ignored**（另有 4 条 doc test 全过）。未修复版对照（回退实现、保留新测试）：`hickory-proto` 1 败（`test_should_retry_whitelist`）、`hickory-resolver` 2 败（`test_extend_records_tightens_valid_until`、`test_truncated_only_udp_returns_response`），修复版上述全部通过。
+  - 宿主 WSL：根包 836 过 / 0 败 / 4 ignored；`hickory-proto` 228 过 / 47 doc test 过；`hickory-resolver` 71 过 / 0 败 / 3 ignored。
+  - 宿主 Windows 根包：`cargo test --offline`＝**820 过 / 0 败 / 4 ignored**；`cargo check --offline`、`cargo clippy --offline`（无源码告警）、`cargo fmt -p smartdns -- --check` 均退出码 0。
+  - 根包 `cargo check --offline`、`cargo clippy --offline`、`cargo fmt -p smartdns -- --check` 均退出码 0（仅有增量缓存 hard-link 环境警告）。hickory 改动文件 `h3_server.rs`、`config.rs` 通过 `rustfmt --edition 2021 --check`；其余改动文件仅剩与本批无关的既有导入顺序/历史换行差异。

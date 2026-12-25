@@ -3,9 +3,17 @@ use super::super::{
     service_manager::{ServiceCommand, ServiceCommands, ServiceDefinition},
 };
 
+use cfg_if::cfg_if;
+
 pub const SERVICE_NAME: &str = "smartdns";
 
-pub const CONF_PATH: &str = "/usr/local/etc/smartdns/smartdns.conf";
+cfg_if! {
+    if #[cfg(target_arch = "aarch64")] {
+        pub const CONF_PATH: &str = "/opt/homebrew/etc/smartdns/smartdns.conf";
+    } else {
+        pub const CONF_PATH: &str = "/usr/local/etc/smartdns/smartdns.conf";
+    }
+}
 
 #[inline]
 pub fn create_service_definition() -> ServiceDefinition {
@@ -53,4 +61,19 @@ pub fn create_service_definition() -> ServiceDefinition {
 
     ServiceDefinition::new(crate::NAME.to_string(), installer, commands)
         .without_pre_install_uninstall()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CONF_PATH;
+
+    #[test]
+    fn conf_path_matches_target_arch() {
+        let expected = if cfg!(target_arch = "aarch64") {
+            "/opt/homebrew/etc/smartdns/smartdns.conf"
+        } else {
+            "/usr/local/etc/smartdns/smartdns.conf"
+        };
+        assert_eq!(CONF_PATH, expected);
+    }
 }

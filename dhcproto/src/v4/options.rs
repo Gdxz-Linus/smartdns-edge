@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashMap, iter, net::Ipv4Addr};
 use crate::{
     decoder::{Decodable, Decoder},
     encoder::{Encodable, Encoder},
-    error::{DecodeError, DecodeResult, EncodeResult},
+    error::{DecodeError, DecodeResult, EncodeError, EncodeResult},
     v4::bulk_query,
     v4::{fqdn, relay},
 };
@@ -1310,9 +1310,12 @@ impl Decodable for UnknownOption {
 
 impl Encodable for UnknownOption {
     fn encode(&self, e: &mut Encoder<'_>) -> EncodeResult<()> {
-        // TODO: account for >255 len
+        let len = self.data.len();
+        if len > u8::MAX as usize {
+            return Err(EncodeError::OptionTooLong { len });
+        }
         e.write_u8(self.code)?;
-        e.write_u8(self.data.len() as u8)?;
+        e.write_u8(len as u8)?;
         e.write_slice(&self.data)?;
         Ok(())
     }
@@ -1684,6 +1687,27 @@ mod tests {
         )?;
 
         Ok(())
+    }
+
+    #[test]
+    fn unknown_option_payload_over_255_is_rejected() {
+        let opt = UnknownOption::new(OptionCode::Unknown(250), vec![0u8; 256]);
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        let err = opt.encode(&mut enc).unwrap_err();
+        assert!(matches!(err, EncodeError::OptionTooLong { len: 256 }));
+        assert!(buf.is_empty(), "超长选项不能写出截断的长度前缀");
+    }
+
+    #[test]
+    fn unknown_option_payload_at_255_is_encoded() {
+        let opt = UnknownOption::new(OptionCode::Unknown(250), vec![0x5a; 255]);
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        opt.encode(&mut enc).unwrap();
+        assert_eq!(&buf[..2], &[250, 255]);
+        assert_eq!(buf.len(), 257);
+        assert!(buf[2..].iter().all(|&byte| byte == 0x5a));
     }
 
     #[test]

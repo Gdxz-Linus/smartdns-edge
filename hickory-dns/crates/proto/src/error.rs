@@ -651,12 +651,34 @@ impl ProtoError {
         Ordering::Equal
     }
 
-    /// Whether the query should be retried after this error
+    /// Whether the query should be retried after this error.
+    ///
+    /// 🔐 编号 162：改为白名单——只有「可能瞬时」的错误才值得重试；其余
+    /// （格式错误、参数错误、被拒、取消、缓冲区超限、未知类型、字符串错误等
+    /// 确定性失败）默认不重试，避免 RetryDnsHandle 反复重发必败请求。
     pub fn should_retry(&self) -> bool {
-        !matches!(
-            self.kind(),
-            ProtoErrorKind::NoConnections | ProtoErrorKind::NoRecordsFound { .. }
-        )
+        // `Io` 变体仅在 std 特性下存在，no_std 构建保留其余瞬时错误白名单。
+        #[cfg(feature = "std")]
+        {
+            matches!(
+                self.kind(),
+                ProtoErrorKind::Busy
+                    | ProtoErrorKind::Timeout
+                    | ProtoErrorKind::Timer
+                    | ProtoErrorKind::Io(_)
+                    | ProtoErrorKind::Poisoned
+            )
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            matches!(
+                self.kind(),
+                ProtoErrorKind::Busy
+                    | ProtoErrorKind::Timeout
+                    | ProtoErrorKind::Timer
+                    | ProtoErrorKind::Poisoned
+            )
+        }
     }
 
     /// Whether this error should count as an attempt

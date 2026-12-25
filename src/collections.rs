@@ -97,10 +97,10 @@ impl<T> DomainMap<T> {
         name.set_fqdn(true);
 
         if name.is_sub() {
-            self.wildcards
-                .entry(name.deref().clone())
-                .or_default()
-                .push(name.clone());
+            let bucket = self.wildcards.entry(name.deref().clone()).or_default();
+            if !bucket.contains(&name) {
+                bucket.push(name.clone());
+            }
         }
 
         self.map.insert(name, value)
@@ -109,10 +109,16 @@ impl<T> DomainMap<T> {
     #[inline]
     pub fn remove(&mut self, name: &WildcardName) -> Option<T> {
         if name.is_sub() {
-            self.wildcards
-                .entry(name.deref().clone())
-                .or_default()
-                .retain(|n| n != name);
+            let key = name.deref().clone();
+            let should_remove = if let Some(bucket) = self.wildcards.get_mut(&key) {
+                bucket.retain(|n| n != name);
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if should_remove {
+                self.wildcards.remove(&key);
+            }
         }
         self.map.remove(name)
     }
@@ -494,6 +500,34 @@ mod tests {
         assert!(!set.contains(&"example.com".parse().unwrap()));
         assert!(!set.contains(&"www.example.com".parse().unwrap()));
         assert!(!set.contains(&"a.www.example.com".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_wildcards_index_dedup_and_cleanup() {
+        let mut wildcard = WildcardName::from_str("*.example.com").unwrap();
+        wildcard.set_fqdn(true);
+        let mut other = WildcardName::from_str("a*.example.com").unwrap();
+        other.set_fqdn(true);
+
+        let mut set = DomainSet::new();
+        assert!(set.insert(wildcard.clone()));
+        assert!(set.insert(other.clone()));
+        assert!(!set.insert(wildcard.clone()));
+        assert_eq!(set.len(), 2);
+
+        assert_eq!(set.0.wildcards.len(), 1);
+        let bucket = set.0.wildcards.values().next().unwrap();
+        assert_eq!(bucket.len(), 2);
+        assert_eq!(bucket.iter().filter(|n| **n == wildcard).count(), 1);
+
+        assert!(set.remove(&wildcard));
+        let bucket = set.0.wildcards.values().next().unwrap();
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(bucket[0], other);
+
+        assert!(set.remove(&other));
+        assert!(set.0.wildcards.is_empty());
+        assert!(set.is_empty());
     }
 
     #[test]

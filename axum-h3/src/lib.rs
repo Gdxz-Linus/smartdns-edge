@@ -64,6 +64,10 @@ pub trait PeerAcceptor {
 /// 关停时等待在途连接/请求结束的上限，与 `app.rs` 的 `shutdown_timeout` 对齐。
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// accept 连续出错时的退避基准与上限。
+const ACCEPT_ERROR_BACKOFF_BASE: Duration = Duration::from_millis(20);
+const ACCEPT_ERROR_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
 /// 计数守卫：用于活跃连接数和单连接在途请求数。
 ///
 /// 任务正常结束、出错、被取消或 panic 时由 `Drop` 归还计数并唤醒计数等待方。
@@ -135,6 +139,8 @@ where
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let shutdown_notify = Arc::new(Notify::new());
 
+    let mut accept_error_streak: u32 = 0;
+
     let mut sig = std::pin::pin!(signal);
     tracing::trace!("loop start");
     loop {
@@ -161,7 +167,34 @@ where
                 // **整个 accept 循环退出**，服务不再接受新连接。
                 // QUIC 的 accept 错误通常是单个连接的问题（握手失败、对端异常），
                 // 不该终止整个监听。这里记日志后继续接受下一个连接。
-                tracing::warn!("accept error (continuing to accept): {e}");
+                // 编号 141：连续错误退避，避免持续性错误热循环刷日志。
+                accept_error_streak += 1;
+                if accept_error_streak <= 1 {
+                    tracing::warn!("accept error (continuing to accept): {e}");
+                } else {
+                    tracing::debug!(
+                        accept_error_streak,
+                        "accept error (continuing to accept): {e}"
+                    );
+                }
+                let backoff = ACCEPT_ERROR_BACKOFF_BASE
+                    .saturating_mul(1u32 << accept_error_streak.min(4))
+                    .min(ACCEPT_ERROR_BACKOFF_MAX);
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = &mut sig => {
+                        tracing::trace!("cancellation triggered");
+                        shutdown_requested.store(true, Ordering::SeqCst);
+                        shutdown_notify.notify_waiters();
+                        if !wait_for_count_zero(&active, &active_notify, SHUTDOWN_WAIT_TIMEOUT).await {
+                            tracing::warn!(
+                                "HTTP/3 shutdown timed out waiting for {} active connection(s)",
+                                active.load(Ordering::SeqCst)
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 continue;
             }
         };
@@ -170,6 +203,8 @@ where
             tracing::trace!("acceptor end of conn");
             return Ok(());
         };
+
+        accept_error_streak = 0;
 
         // server each connection in the background
         let h_svc_cp = h_svc.clone();

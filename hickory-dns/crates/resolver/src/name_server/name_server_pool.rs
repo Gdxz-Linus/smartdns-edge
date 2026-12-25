@@ -127,12 +127,13 @@ impl<P: ConnectionProvider> PoolState<P> {
         skip_udp: &mut bool,
         err: &mut ProtoError,
         busy: &mut SmallVec<[NameServer<P>; 2]>,
+        last_truncated: &mut Option<DnsResponse>,
     ) -> Proceed {
         let (conn, e) = match result {
             Ok(response) if response.truncated() => {
                 debug!("truncated response received, retrying over TCP");
                 *skip_udp = true;
-                *err = ProtoError::from("received truncated response");
+                *last_truncated = Some(response);
                 return Proceed::Next;
             }
             Ok(response) => return Proceed::ReturnOk(response),
@@ -206,6 +207,7 @@ impl<P: ConnectionProvider> PoolState<P> {
         let mut busy = SmallVec::<[NameServer<P>; 2]>::new();
         let mut err = ProtoError::from(ProtoErrorKind::NoConnections);
         let mut skip_udp = false;
+        let mut last_truncated: Option<DnsResponse> = None;
 
         loop {
             let mut par_conns = SmallVec::<[NameServer<P>; 2]>::new();
@@ -232,6 +234,10 @@ impl<P: ConnectionProvider> PoolState<P> {
                     backoff *= 2;
                     continue;
                 }
+                if let Some(res) = last_truncated.take() {
+                    debug!("no TCP fallback available, returning truncated response");
+                    return Ok(res);
+                }
                 return Err(err);
             }
 
@@ -242,7 +248,13 @@ impl<P: ConnectionProvider> PoolState<P> {
                 // 🚀 单发包特化处理：直接 await，0 额外开销
                 let conn = par_conns.pop().unwrap();
                 let result = conn.send(request.clone()).first_answer().await.map_err(|e| (conn, e));
-                match Self::process_res(result, &mut skip_udp, &mut err, &mut busy) {
+                match Self::process_res(
+                    result,
+                    &mut skip_udp,
+                    &mut err,
+                    &mut busy,
+                    &mut last_truncated,
+                ) {
                     Proceed::ReturnOk(res) => return Ok(res),
                     Proceed::ReturnErr(e) => return Err(e),
                     Proceed::Next => {}
@@ -261,7 +273,13 @@ impl<P: ConnectionProvider> PoolState<P> {
                     futures_util::future::Either::Right((r, rem)) => (r, futures_util::future::Either::Right(rem)),
                 };
 
-                match Self::process_res(result1, &mut skip_udp, &mut err, &mut busy) {
+                match Self::process_res(
+                    result1,
+                    &mut skip_udp,
+                    &mut err,
+                    &mut busy,
+                    &mut last_truncated,
+                ) {
                     Proceed::ReturnOk(res) => return Ok(res),
                     Proceed::ReturnErr(e) => return Err(e),
                     Proceed::Next => {
@@ -270,7 +288,13 @@ impl<P: ConnectionProvider> PoolState<P> {
                             futures_util::future::Either::Left(rem) => rem.await,
                             futures_util::future::Either::Right(rem) => rem.await,
                         };
-                        match Self::process_res(result2, &mut skip_udp, &mut err, &mut busy) {
+                        match Self::process_res(
+                            result2,
+                            &mut skip_udp,
+                            &mut err,
+                            &mut busy,
+                            &mut last_truncated,
+                        ) {
                             Proceed::ReturnOk(res) => return Ok(res),
                             Proceed::ReturnErr(e) => return Err(e),
                             Proceed::Next => {}
@@ -290,7 +314,13 @@ impl<P: ConnectionProvider> PoolState<P> {
                     .collect::<FuturesUnordered<_>>();
 
                 while let Some(result) = requests.next().await {
-                    match Self::process_res(result, &mut skip_udp, &mut err, &mut busy) {
+                    match Self::process_res(
+                        result,
+                        &mut skip_udp,
+                        &mut err,
+                        &mut busy,
+                        &mut last_truncated,
+                    ) {
                         Proceed::ReturnOk(res) => return Ok(res),
                         Proceed::ReturnErr(e) => return Err(e),
                         Proceed::Next => {}
@@ -349,6 +379,7 @@ mod tests {
         Pending,
         ResponseCode(ResponseCode),
         Success,
+        Truncated,
     }
 
     impl DnsHandle for MockDnsHandle {
@@ -374,6 +405,12 @@ mod tests {
                         60,
                         RData::A(A::new(192, 0, 2, 1)),
                     ));
+                    DnsResponse::from_message(message)
+                }
+                MockReply::Truncated => {
+                    let mut message = Message::response(0x1234, request.op_code());
+                    message.add_query(query.clone());
+                    message.set_truncated(true);
                     DnsResponse::from_message(message)
                 }
             };
@@ -466,6 +503,62 @@ mod tests {
         .await
         .expect("pending response should time out instead of hanging")
         .expect("pool should fall back after the response timeout");
+        assert_eq!(response.id(), 0x1234);
+    }
+
+    async fn pool_lookup_with_replies(
+        replies: Vec<(NameServerConfig, MockReply)>,
+    ) -> Result<DnsResponse, ProtoError> {
+        let opts = Arc::new(ResolverOpts {
+            num_concurrent_reqs: 1,
+            server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
+            ..ResolverOpts::default()
+        });
+
+        let servers = replies
+            .into_iter()
+            .map(|(config, reply)| {
+                NameServer::from_conn(
+                    &config,
+                    config.connections.first().unwrap().clone(),
+                    Arc::clone(&opts),
+                    MockDnsHandle { reply },
+                    MockProvider,
+                )
+            })
+            .collect();
+
+        let pool = NameServerPool::from_nameservers(servers, opts);
+        let name = Name::from_str("www.example.com.").unwrap();
+        pool.lookup(
+            Query::query(name, RecordType::A),
+            DnsRequestOptions::default(),
+        )
+        .first_answer()
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_truncated_only_udp_returns_response() {
+        subscribe();
+        let config = NameServerConfig::udp(IpAddr::from([127, 0, 0, 1]));
+        let response = pool_lookup_with_replies(vec![(config, MockReply::Truncated)])
+            .await
+            .expect("all-UDP pool should return the last truncated response");
+        assert!(response.truncated());
+        assert_eq!(response.id(), 0x1234);
+    }
+
+    #[tokio::test]
+    async fn test_truncated_udp_falls_back_to_tcp() {
+        subscribe();
+        let udp = NameServerConfig::udp(IpAddr::from([127, 0, 0, 1]));
+        let tcp = NameServerConfig::tcp(IpAddr::from([127, 0, 0, 2]));
+        let response =
+            pool_lookup_with_replies(vec![(udp, MockReply::Truncated), (tcp, MockReply::Success)])
+                .await
+                .expect("TCP fallback should succeed");
+        assert!(!response.truncated());
         assert_eq!(response.id(), 0x1234);
     }
 

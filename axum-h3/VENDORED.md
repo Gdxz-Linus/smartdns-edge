@@ -70,6 +70,12 @@
      `cargo fmt -p smartdns -- --check` 通过；根包全量 `cargo test --offline` 为
      **812 passed / 6 failed / 4 ignored**（6 条均为任务给定的已知基线偶发失败）。
 
+- **编号 141**（`accept` 错误退避）：`serve_inner` 的 `Err(e)` 分支原来立即 `warn!` + `continue`，
+  持续性错误会热循环刷日志。现维护 `accept_error_streak`：首次错误仍 `warn!`，连续错误降为 `debug!`；
+  退避 `20ms << min(streak,4)` 上限 200ms（`ACCEPT_ERROR_BACKOFF_BASE` / `MAX`），
+  且退避等待与关停信号 `&mut sig` 用 `tokio::select!` 竞争——关停不必等退避结束。
+  成功接受连接后 streak 归零。无 `PeerAcceptor` mock 测试（现有测试只覆盖关停计数辅助函数），靠编译与逻辑核对。
+
 **除此之外与上游逐字节相同** —— 想核对时，拿同版本 `.crate` 解包后与本目录 diff 即可
 （`curl -sSL https://static.crates.io/crates/axum-h3/axum-h3-0.0.6.crate | tar -xzO axum-h3-0.0.6/src/lib.rs`）。
 

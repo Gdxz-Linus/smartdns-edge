@@ -708,13 +708,7 @@ impl Decodable for DhcpOption {
                 DhcpOption::IAPrefix(IAPrefix::decode(&mut dec)?)
             }
             OptionCode::DomainSearchList => {
-                let mut name_decoder = BinDecoder::new(decoder.read_slice(len)?);
-                let mut names = Vec::new();
-                while let Ok(name) = Name::read(&mut name_decoder) {
-                    names.push(name);
-                }
-
-                DhcpOption::DomainSearchList(names)
+                DhcpOption::DomainSearchList(decoder.read_domains(len)?)
             }
             OptionCode::NtpServer => {
                 let mut dec = Decoder::new(decoder.read_slice(len)?);
@@ -1296,6 +1290,49 @@ mod tests {
         assert_eq!(
             DhcpOption::decode(&mut Decoder::new(&encoded)).unwrap(),
             vendor_class
+        );
+    }
+
+    fn domain_search_list_option(payload: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(4 + payload.len());
+        let code: u16 = OptionCode::DomainSearchList.into();
+        raw.extend_from_slice(&code.to_be_bytes());
+        raw.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        raw.extend_from_slice(payload);
+        raw
+    }
+
+    #[test]
+    fn domain_search_list_rejects_corrupt_tail() {
+        // 一个合法的域名（example.com）后面跟一个非法长度字节 0x40。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
+        payload.extend_from_slice(&[3, b'c', b'o', b'm', 0]);
+        payload.push(0x40);
+
+        let raw = domain_search_list_option(&payload);
+        let result = DhcpOption::decode(&mut Decoder::new(&raw));
+        assert!(
+            result.is_err(),
+            "损坏的 v6 DomainSearchList 必须报错，不能静默丢弃（实际 {result:?}）"
+        );
+    }
+
+    #[test]
+    fn domain_search_list_decodes_valid_names() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
+        payload.extend_from_slice(&[3, b'c', b'o', b'm', 0]);
+        payload.extend_from_slice(&[3, b'o', b'r', b'g', 0]);
+
+        let raw = domain_search_list_option(&payload);
+        let decoded = DhcpOption::decode(&mut Decoder::new(&raw)).unwrap();
+        assert_eq!(
+            decoded,
+            DhcpOption::DomainSearchList(vec![
+                Name::from_str("example.com.").unwrap(),
+                Name::from_str("org.").unwrap(),
+            ])
         );
     }
 }

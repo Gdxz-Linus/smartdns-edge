@@ -3,6 +3,7 @@
 /target/
 # 内嵌副本的构建产物（Cargo 工作区各自的 target）
 /dhcproto/target/
+/axum-h3/target/
 /hickory-dns/target/
 /surge-ping/target/
 

@@ -127,10 +127,19 @@ impl Lookup {
         Self::new_with_deadline(self.query.clone(), Arc::from(records), valid_until)
     }
 
-    /// Add new records to this lookup, without creating a new Lookup
+    /// Add new records to this lookup, without creating a new Lookup.
+    ///
+    /// 🔐 编号 176：与 `append` 同口径——追加记录的 TTL 更短时把 `valid_until` 收紧
+    /// 到更早的截止时间（原来沿用原截止时间，可能超过新记录的 TTL）。
     pub fn extend_records(&mut self, other: Vec<Record>) {
         let mut records = Vec::with_capacity(self.len() + other.len());
         records.extend_from_slice(&self.records);
+        if let Some(min_ttl) = other.iter().map(|r| r.ttl()).min() {
+            let candidate = Instant::now() + Duration::from_secs(u64::from(min_ttl));
+            if candidate < self.valid_until {
+                self.valid_until = candidate;
+            }
+        }
         records.extend(other);
         self.records = Arc::from(records);
     }
@@ -366,5 +375,46 @@ mod tests {
             *a2.data()
         );
         assert_eq!(lookup.next(), None);
+    }
+
+    #[test]
+    fn test_extend_records_tightens_valid_until() {
+        let mut lookup = Lookup::from_rdata(
+            crate::proto::op::Query::default(),
+            RData::A(A::new(127, 0, 0, 1)),
+        );
+        let before = lookup.valid_until();
+
+        let before_append = Instant::now();
+        lookup.extend_records(vec![Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            60,
+            RData::A(A::new(127, 0, 0, 2)),
+        )]);
+        let after = lookup.valid_until();
+
+        assert!(after < before, "追加短 TTL 记录后必须收紧截止时间");
+        assert!(
+            after >= before_append + Duration::from_secs(60),
+            "截止时间应按追加记录的 TTL 计算"
+        );
+        assert!(
+            after <= Instant::now() + Duration::from_secs(60),
+            "截止时间不应晚于追加时刻加 TTL"
+        );
+        assert_eq!(lookup.records().len(), 2);
+
+        // 追加更长 TTL 的记录不能延长截止时间。
+        lookup.extend_records(vec![Record::from_rdata(
+            Name::from_str("www.example.com.").unwrap(),
+            120,
+            RData::A(A::new(127, 0, 0, 3)),
+        )]);
+        assert_eq!(lookup.valid_until(), after);
+
+        // 空列表不改截止时间。
+        lookup.extend_records(Vec::new());
+        assert_eq!(lookup.valid_until(), after);
+        assert_eq!(lookup.records().len(), 3);
     }
 }

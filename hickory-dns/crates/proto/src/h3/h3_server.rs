@@ -47,14 +47,15 @@ impl H3Server {
     ) -> Result<Self, ProtoError> {
         let mut config = TlsServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&TLS13])
-            .expect("TLS1.3 not supported")
+            .map_err(ProtoError::from)?
             .with_no_client_auth()
             .with_cert_resolver(server_cert_resolver);
 
         config.alpn_protocols = vec![ALPN_H3.to_vec()];
 
-        let mut server_config =
-            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(config).unwrap()));
+        let mut server_config = ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(config).map_err(ProtoError::from)?,
+        ));
         server_config.transport = Arc::new(super::transport());
 
         let socket = socket.into_std()?;

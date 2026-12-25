@@ -62,6 +62,13 @@ pub enum EncodeError {
         len: usize,
     },
 
+    /// an option payload exceeds the single-option length limit
+    #[error("option payload exceeds the maximum option length of 255: {len}")]
+    OptionTooLong {
+        /// payload length that was attempted
+        len: usize,
+    },
+
     /// io error
     #[error("io error {0}")]
     IoError(#[from] io::Error),
