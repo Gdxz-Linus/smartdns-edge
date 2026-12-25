@@ -1007,6 +1007,44 @@ impl quinn::UdpPoller for QuicUdpPoller {
 }
 
 #[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
+impl QuicUdpSocket {
+    /// 编号 67：把 `transmit.ecn` 写入套接字默认 TOS/TCLASS，供已连接分支的不带地址
+    /// `io.try_send` 使用（等价于 quinn-udp `prepare_msg` 里的 cmsg）。
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn apply_ecn(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        let socket = socket2::SockRef::from(&*self.io);
+        // None 也要写 0，清除该套接字上一次设置过的 ECN 位。
+        let ecn = transmit.ecn.map_or(0, |ecn| u32::from(ecn as u8));
+        // 与 quinn-udp 的 prepare_msg 一致：IPv4 及 IPv4-mapped IPv6 使用 IP_TOS。
+        let is_ipv4 = transmit.destination.is_ipv4()
+            || matches!(
+                transmit.destination.ip(),
+                IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some()
+            );
+        if is_ipv4 {
+            return socket.set_tos_v4(ecn);
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            socket.set_tclass_v6(ecn)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            // socket2 0.6.0 未在 iOS 上暴露 set_tclass_v6；IPv6 ECN 退化为不设置，
+            // 发送本身不受影响。IPv4 仍由上面的 set_tos_v4 覆盖。
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(feature = "dns-over-quic", feature = "dns-over-h3"))]
 impl quinn::AsyncUdpSocket for QuicUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(QuicUdpPoller {
@@ -1048,41 +1086,6 @@ impl quinn::AsyncUdpSocket for QuicUdpSocket {
         self.io.try_io(tokio::io::Interest::WRITABLE, || {
             self.inner.send((&*self.io).into(), transmit)
         })
-    }
-
-    /// 编号 67：把 `transmit.ecn` 写入套接字默认 TOS/TCLASS，供已连接分支的不带地址
-    /// `io.try_send` 使用（等价于 quinn-udp `prepare_msg` 里的 cmsg）。
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    fn apply_ecn(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        let socket = socket2::SockRef::from(&*self.io);
-        // None 也要写 0，清除该套接字上一次设置过的 ECN 位。
-        let ecn = transmit.ecn.map_or(0, |ecn| u32::from(ecn as u8));
-        // 与 quinn-udp 的 prepare_msg 一致：IPv4 及 IPv4-mapped IPv6 使用 IP_TOS。
-        let is_ipv4 = transmit.destination.is_ipv4()
-            || matches!(
-                transmit.destination.ip(),
-                IpAddr::V6(addr) if addr.to_ipv4_mapped().is_some()
-            );
-        if is_ipv4 {
-            return socket.set_tos_v4(ecn);
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            socket.set_tclass_v6(ecn)
-        }
-        #[cfg(target_os = "ios")]
-        {
-            // socket2 0.6.0 未在 iOS 上暴露 set_tclass_v6；IPv6 ECN 退化为不设置，
-            // 发送本身不受影响。IPv4 仍由上面的 set_tos_v4 覆盖。
-            Ok(())
-        }
     }
 
     fn poll_recv(
