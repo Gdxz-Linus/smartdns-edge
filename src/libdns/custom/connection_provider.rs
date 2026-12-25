@@ -949,7 +949,7 @@ impl QuicSocketBinder for TokioRuntimeProvider {
 struct QuicUdpSocket {
     io: Arc<tokio::net::UdpSocket>,
     inner: quinn::udp::UdpSocketState,
-    /// 套接字是否已 `connect()` 到上游（connect 失败时是未连接，仍需带地址发送）
+    /// 套接字是否已 `connect()` 到上游（macOS/BSD 据此选择不带地址发送）
     #[allow(dead_code)]
     connected: bool,
     /// macOS/BSD 上「写 TOS/TCLASS + 发送」必须原子，避免 Endpoint / Connection 并发覆盖 ECN。
@@ -1093,10 +1093,14 @@ impl quinn::AsyncUdpSocket for QuicUdpSocket {
     ) -> Poll<io::Result<usize>> {
         loop {
             ready!(self.io.poll_recv_ready(cx))?;
-            if let Ok(res) = self.io.try_io(tokio::io::Interest::READABLE, || {
+            match self.io.try_io(tokio::io::Interest::READABLE, || {
                 self.inner.recv((&*self.io).into(), bufs, meta)
             }) {
-                return Poll::Ready(Ok(res));
+                Ok(res) => return Poll::Ready(Ok(res)),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                // 非 WouldBlock 错误必须上抛：否则 ready 位不清会空转；
+                // 上抛后 quinn 会终止该 endpoint。
+                Err(err) => return Poll::Ready(Err(err)),
             }
         }
     }
@@ -1146,8 +1150,9 @@ impl quinn::AsyncUdpSocket for QuicUdpSocket {
 ///    而且 binder 是在 `new_connection` 里按具体上游地址调用的（见上一层的调用点），
 ///    所以"认死"不会妨碍同实例使用多个 DoQ 上游。
 ///
-/// ⚠️ connect 失败只告警、继续用未连接的套接字：可用性优先。QUIC 本身有握手校验，
-/// 伪造的答案进不来；这里省下的是"内核提前丢包"的开销，不值得为它牺牲一条能用的上游。
+/// ⚠️ connect 失败必须直接返回错误，不得降级继续用未连接的套接字：Windows 会把它一直判为
+/// 可读就绪，而 `recv` 返回 WouldBlock，导致 quinn 事件循环空转（每个约 40% 单核）且套接字
+/// 不释放；原「只告警继续用」的设计实际不可用。
 ///
 /// 已知边界：如果上游在握手后通告备用地址、要求客户端迁过去（RFC 9000 的 preferred address），
 /// 连接型套接字会拒绝发往新地址的报文。本项目只做客户端、quinn 也未启用该迁移，暂不构成问题；
@@ -1166,10 +1171,8 @@ fn prepare_quic_socket(
     setup_socket(&socket, None, so_mark, device);
 
     if let Err(err) = socket.connect(server_addr) {
-        crate::log::warn!(
-            "failed to connect the QUIC socket to upstream {server_addr}, \
-             source filtering is OFF for this upstream: {err}"
-        );
+        crate::log::warn!("failed to connect the QUIC socket to upstream {server_addr}: {err}");
+        return Err(err);
     }
 
     Ok(socket)
@@ -1239,6 +1242,24 @@ mod p1_9_quic_source_filter_tests {
         assert!(
             !leaked,
             "来源不符的报文必须被内核丢弃（这就是本项要的效果）"
+        );
+    }
+
+    /// connect 失败必须返回 Err：不能把未连接的套接字交给 quinn（否则 Windows 上空转）。
+    ///
+    /// IPv4 套接字 connect 到 IPv6 地址会因地址族不匹配而失败
+    /// （Windows 为 WSAEAFNOSUPPORT，Linux 为 EAFNOSUPPORT），不依赖路由或网络环境。
+    #[test]
+    fn test_quic_socket_connect_failure_returns_error() {
+        let result = prepare_quic_socket(
+            "0.0.0.0:0".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+            None,
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "connect 失败必须返回 Err，不能把未连接的套接字交给 quinn"
         );
     }
 }

@@ -1,93 +1,119 @@
 ### 概述
 
-本次更新修复 **74 个问题**，覆盖解析正确性、服务稳定性、安全加固与配置行为。多数问题只在特定条件下显现，一旦发生会造成解析结果错误或服务异常。升级无需修改配置文件，有两处行为变化需要留意，见文末「升级须知」。
+本次更新修复 **123 个问题**，覆盖解析正确性、功能、性能、服务稳定性、安全加固与配置行为。多数问题只在特定条件下出现，但一旦出现会导致解析结果错误或服务异常。**升级前请先看「升级须知」：服务名已变更，需要先卸载旧服务再重装。**
 
 ### 解析正确性
 
-- **主域名的规则现在对子域名生效。** 此前 `domain-rules /example.com/ -rr-ttl 33` 只对 `example.com` 本身起作用，查询 `www.example.com` 时该规则不生效。现在子域名会继承主域名的设置；子域名另写规则时，以子域名为准。
-- **系统 hosts 文件此前从未被读取。** 配置了 `hosts-file` 也不生效，文件里的条目无法解析。现在正常读取。
-- **双栈查询时，一个地址族探测超时会连累另一个。** 主查询已经拿到结果，却因另一族的探测超时而返回 SERVFAIL。现在主查询不受影响。
-- **`ipv4only.arpa.` 的 AAAA 查询返回空应答。** 该域名用于探测 NAT64 前缀，空应答导致探测失败。现已修复。
-- **DNS64 的 /56 前缀合成出错。** 合成出的 IPv6 地址不正确。现已修复。
-- **同一域名配置多条 `address` 规则时只保留最后一条。** 其余规则静默丢失。现在全部生效。
-- **开启访问控制后，MAC 白名单内的客户端被全部拒绝。** 现已修复。
-- **一行内写多个 `-ipset` 或 `-nftset` 时只保留最后一个。** 现在全部写入。
-- **嵌套 `conf-file` 的通配符找错目录。** 子目录中的 `conf.d/*.conf` 匹配不到文件。现在以当前正在加载的配置文件为基准；路径含目录时，也不再退化为只按文件名查找。
-- **`bind-cert-file` 与 `bind-cert-key-file` 的相对路径找错目录。** 此前以启动时所在目录为基准，从不同目录启动会加载到不同证书，或直接加载失败。现在按配置文件所在目录解析。
-- **只配置证书或只配置私钥时，程序静默生成自签证书覆盖你的配置。** 服务照常启动，TLS 照常握手，但客户端校验必然失败。现在明确报错，指出缺少哪一项。
-- **域名集合文件支持制表符分隔。** 无法解析的行在启动时按条数告警，不再静默跳过。
-- **缓存刷新不再清零访问热度。** 此前被反复访问的域名只要遇上刷新，访问次数就掉回 1，永远达不到后台预取的门槛。现在只有后台预取才会重置。
-- **查不到记录时返回 SERVFAIL。** 程序自己构造的 SOA 记录无法还原，客户端会当成服务器故障反复重试。现在改为返回 NOERROR。
+- **上游连接与查询**：查询默认携带 EDNS（4096 字节载荷；此前仅配置客户端子网时携带）；IPv6 字面量上游可正常连接（此前握手名带方括号，Host 头还多一层括号）；bootstrap 缓存可命中（写入键与查询键写法不一致）；mDNS 不再添加无法连接的 IPv6 组播；`-whitelist-ip` 只放行名单内地址；`-no-rule-nameserver` 走正常的上游链路。
+- **此前不生效的规则**：`domain-rules -cname` 的中间件此前未挂载；`-no-cache` 读到旧快照；双栈监听下 IP 型与 MAC 型客户端规则全部失配；通配符规则的父域继承链断裂、含大写字母的查询名匹配不上。
+- **选项与本地应答**：`ech` 按 Base64 正确解码；`force-qtype-SOA` 支持多类型、区间与 `-` 清空；`dualstack-ip-selection -d no` 真能关闭双栈对决；`ipv4only.arpa` 不再绕过 `force-AAAA-SOA`；hosts、`srv-record`/`https-record`、`whoami.` 的本地应答 TTL 不再固定 86400。
+- **域名与类型解析**：`a.com,b.com` 这类写法只取逗号前那段、后面被吞；`\DDD` 十进制转义无法表达 0–32 与 127–255 的字节；末尾孤立反斜杠被静默丢弃；DoH 的 `?name=` 空串被接受；记录类型缺 `IXFR`/`OPT`/`ZERO` 三个别名；裸 `in-addr.arpa.` 被当私网地址。
+- **系统 DNS**：`resolv.conf` 里一行不认识的指令、Windows 搜索列表里一项坏项，都不再让整份失败。
+- **报文解析**：要求完整消费输入（尾部冗余字节此前被静默接受）；畸形报文能正确回 FORMERR；问题条数不为 1 时不再退化成根域查询；回滚后不再残留被丢弃的字节；DoQ 服务端校验并置 `Message ID = 0`。
+- **记录格式**：SVCB/HTTPS 尾部残渣判畸形、空 `alpn`/空 hint 列表被拒、`port` 校验长度、`mandatory` 校验键序、`no-default-alpn` 文案修正、未知键输出 `keyNNNNN` 且能再解析、文本输出去尾逗号并转义；CAA 标签长度写读一致并转义引号反斜杠；CERT 保留算法号、ECS 尾部字节、EDNS 超长长度、OPT 相等判断、CSYNC 标志位一并修正。
+- **DHCP 与 ICMP**：v6 定长选项按长度消费、v4/v6 选项解码不再吞错返回半个、UserClass/VendorClass 长度字段修正、选项 37 不再被解成 23、畸形选项在 debug 构建下不再崩溃、中继子选项与 option 121 降级为未知选项；ICMPv4/v6 差错包内嵌 Echo 头偏移修正、重复地址去重、取消后不再残留等待项、网络错误时正确清理。
+- **其余**：hosts 空文件保护判据、租约时间戳解析失败整行丢弃、dnsmasq 伪造 SOA 归属名、ipset/nftset 的过期 TTL 补上域名规则级、`ip-set` 不再依赖写在 `proxy-server` 之后。
+
+### 功能改进
+
+- **配置与文件**：配置了 `ca-file` 时不再覆盖已配的 `ca-path`；`bind-quic` 的相对证书路径按配置目录解析；`dnsmasq-lease-file` 启动时不存在也会挂载、文件出现后自动生效；`ip-set` 行内残字（如 `2.3.4.5/16qwerty`）跳过并告警；不再每次启动多打一条误导性「缺 group-end」告警；`hosts-file` 在 Windows 下不再吞掉行尾注释，`-c` 下相对路径不再变成根路径。
+- **管理接口与 DoH**：删掉 `api-token` 立即撤销旧口令（重载时还会检查暴露面）；`/api/docs` 与 `/api/openapi.json` 可直接打开；`POST /dns-query` 不带 `Accept` 也返回 DNS 二进制报文；`/api/addresses` 识别大写 `ADDRESS`、列主配置不再半路停；路径脱敏（Windows 的 `\\?\` 前缀）、「加载时间」字段、`?dns=` 解码、DoH POST 超限返回 413 一并修正。
+- **服务安装与启动**：Homebrew 不再先卸载自己；macOS 首次安装能真正加载服务；Debian 的 `update-rc.d` 用对脚本名；通用 sysvinit 脚本补上 enable/disable；`service uninstall` 不再删除程序二进制；`bind-cert-generate yes` 在降权前生成；兼容模式的 daemon 告警可见；全局选项写在 `resolve` 子命令前不再被拒；`resolve -s <非法值>` 报错而非退化为读系统 DNS。
+- **配置解析**：重复 `cname` 改为后者覆盖；`server` 的 `system`/`dhcp` 不区分大小写；配置文件查找顺序确定（此前同名文件选到哪个不定）；代理凭据检查与解析器同口径；**同名规则组重复定义直接报错**（此前第二段被静默丢弃）。
+
+### 性能改进
+
+- **不再做无用功**：测速并发上限不再按两份计数（实际曾是配值的两倍）；上游建连不再阻塞同一上游的并发查询（此前握锁做 TCP+TLS 握手，最长 5 秒）；被拒绝的来源不再留下永久计数条目；DoQ 子流的 debug 日志不再包含查询域名。
+- **超时与状态**：DoH2/DoH3/DoQ 客户端查询有了超时；通道已断开不再被当「繁忙」反复重试；建连失败会记下状态并清掉旧连接；「最快应答」不再接受截断包抢先返回。
+- **落盘与限额**：缓存落盘的文件头条目数与实际写入数一致（单条写失败不再被静默跳过）；`max-connections` 一类限额热重载生效（此前只初始化一次，移除监听后旧限额还在）；HTTP/3 关停会等待已建立的连接与在途请求。
 
 ### 服务稳定性
 
-- **DoQ 长连接不再在第 32 条查询后被断开。** 子流配额改为随子流结束归还。
-- **DoH 与明文 HTTP 监听增加读超时与空闲超时。** 慢速发送请求头的客户端不再能长期占用连接配额。
-- **QUIC 监听在端点关闭后不再持续占用一个处理器核心。**
-- **并发上限的检查与计数合并为一次操作。** 高并发下不再短暂突破 `max-query-limit` 的上限。
-- **ipset 写入在读取集合标志失败时不再整批失效。**
-- **netlink 连接关闭时不再无限循环。** 此前会让 ipset 写入永久卡住。
-- **DHCP 探测的收包缓冲从 1024 字节扩大到 4096 字节。** 带完整选项的应答此前被截断丢弃，表现为「该网段没有 DHCP 服务器」。
-- **UDP 上游遇到 HTTP 代理时自动改用 TCP 查询。** 此前直接报错，用户看到的是「DNS 完全不能用」。
-- **`log-filter` 写错不再导致启动失败。** 改为打印原始表达式与具体错误，然后回退到只记录警告及以上级别。
-- **SOCKS5 代理返回 `0.0.0.0:0` 中继地址时正常工作。**
-- **`max-reply-ip-num` 超出 1 至 16 时告警并取上限。**
-- **`bind-cert-validity-days` 设置超大值不再生成已过期证书。** 上限为 36500 天。
-- **ALT-SVC 通告的 HTTP/3 端口按地址族匹配。** 双栈监听时不再通告错误端口。
-- **TTL 上下限配置倒挂会引发崩溃。** 现已修复。
-- **AES-128-CBC 加密私钥解密失败。** 此前固定按 AES-256 处理。现已修复。
-- **Linux 下降权启动时遗漏 DoQ 证书预生成。** 现已修复。
-- **上游错误在并发合并时被丢弃。** 等待的查询只看到笼统失败。现在保留原始错误。
-- **HTTP/3 监听同步等待握手。** 恶意慢速客户端可阻塞整个监听。现已修复。
-- **mDNS 缺少默认端口时直接崩溃。** 现已修复。
-- **ICMPv4 差错回包固定按无选项的 IP 头解析。** 带 IP Options 的报文被丢弃。现已修复。
-- **ICMPv6 差错回包固定按无扩展报头解析。** 带扩展报头的报文被丢弃。现已修复。
-- **IPv6 mDNS 多播未绑定网卡时崩溃。** 现已修复。
-- **流关闭后并发发送消息会崩溃。** 现已修复。
-- **单个畸形 DHCP 选项导致后续合法选项全部丢弃。** 现已修复。
-- **`force-no-CNAME` 在监听与规则组配置下静默失效。** 现已修复。
+- **证书与降权**：服务器证书不再允许超过根 CA 的 10 年上限；`bind-cert-validity-days 0` 回落默认 390 天并告警；降权失败退出时不再跳过 PID 文件清理与日志排空。
+- **关机**：关机信号在检查与等待之间的竞态修正（此前偶尔丢信号、关不掉）。
+- **缓存与审计**：DNS64 抑制的 AAAA 标记随缓存持久化（此前重启后过期缓存里的 AAAA 又被合成）；审计通道关闭时缓冲中最多 9 条记录不再丢失。
+- **macOS 的 DoQ/DoH3 套接字**连接方式修正（此前可能报 EISCONN 导致 QUIC 上游发不出）；**日志文件打不开时**「只打控制台」的提示现在成立。
 
 ### 安全加固
 
-- **`/tmp` 下的锁文件可被他人预先放置的软链接利用。** 以 root 运行时，攻击者可借此截断任意文件。现在打开时会识别并拒绝软链接，同时校验文件属性。
-- **私钥写入存在可被读取的时间窗口。** 此前私钥先以默认权限写入、再收紧权限，这中间同机任意用户可读；权限收紧失败时也无人知晓。现在创建时即为严格权限，失败会明确报错。
-- **降权失败后不再继续以 root 运行。** 改为打印具体原因并退出。用户名写错时给出明确提示，不再输出一大段程序报错信息。
-- **管理接口的令牌校验在内部异常时不再整体崩溃。**
-- **口令失败计数表满后不再整表清空。** 此前可借此绕过限流。
-- **DoH3 与 DoH(HTTP/2) 的上游响应体增加 64 KB 上限。** 避免异常上游耗尽内存。
-- **DoH 的 `?dns=` 参数增加长度上限。** 与 POST 请求体的 64 KB 限制保持一致。
-- **DNS 报文不再按报文头声明的域名数量预分配内存。** 此前 12 字节的畸形报文可触发数兆字节的内存分配。
-- **配置写入接口不再静默截断回写内容。** 此前会丢掉文件中无法解析的其余行。
-- **Windows 下 ARP 查询的接收缓冲区越界写。** 现已修复。
-- **口令比对耗时随长度变化，可被用来推测口令。** 现已修复。
-- **DHCP 与 DHCPv6 报文解析的长度校验缺失。** 畸形报文此前可能崩溃，现在作为无效报文拒绝。
+- **Linux 降权时清理附加组**：此前降为 nobody 后仍保留 root 的附加组。
+- **PID 文件读取不跟随符号链接并限制长度**：此前指向 `/dev/zero` 的链接能撑爆内存。
 
 ### 配置行为
 
-- **拼错规则组名称现在会告警。** 此前规则静默失效。
-- **监听配置的 `enabled` 字段真正生效。** 此前写 `enabled: false` 的监听照样启动。
-- **审计日志的启用条件过于严格。** 此前强行要求 `audit-num > 0`，导致只配置控制台输出时不生效。现已修复。
-- **7 项配置的默认值与文档脱节。** 双语文档已校正，废弃的应急机制描述已清理。
+- **`log-level` 按你写的生效**（此前被启动默认级别顶掉，实际至少是 info）。
+- **`resolv-hostname` 默认开启**（此前按有没有配 `hosts-file` 推导，实际是关），系统 hosts 文件会被读取。
+- **`log-console` 默认关闭**（此前默认开，不再往控制台打日志）。
+- **`cache-checkpoint-time 0` 真的禁用周期落盘**（此前每 1 秒写一次）。
+- **`serve-expired-ttl 0` 真的停用超时**（此前过期记录被立刻清掉）。
+- **不写 `cache-file` 时缓存文件放在程序所在目录**的 `smartdns.cache`（此前在系统临时目录），旧缓存文件不会被读取。
+- **本地应答 TTL 遵循 `local-ttl`/`rr-ttl-reply-max`**（此前 hosts、`srv-record`、`whoami.` 固定 86400）。
 
 ### 升级须知
 
-1. **主域名的规则开始对子域名生效。** 若你的配置依赖旧行为，升级后结果会变。请检查写在主域名上的 `domain-rules`。
-2. **只配置证书或只配置私钥时会启动失败。** 此前会静默生成自签证书覆盖配置。请补齐另一项，或显式写 `bind-cert-generate yes`。
-
-其余配置无需改动。
+1. **先卸载旧服务，再用新版本重新安装。**
+2. **升级前检查配置，以下两种写法现在会导致启动失败**（此前是静默忽略）：
+   - 同一个规则组定义两次（`group-begin ... group-end` 重名）；
+   - 同一条上游或规则上同时写了 `-whitelist-ip` 与 `-blacklist-ip`。
 
 ---
 
 ## English
 
-This release fixes **74 issues** across resolution correctness, service stability, security hardening and configuration behaviour. Most surfaced only under specific conditions, but each could produce a wrong resolution result or a service failure. No configuration changes are required to upgrade; two behaviour changes deserve attention — see "Upgrade notes".
+### Overview
 
-**Resolution correctness** — rules set on a parent domain now apply to its subdomains (previously `domain-rules /example.com/ -rr-ttl 33` only matched `example.com` itself); the system hosts file is now actually read, so entries in it resolve; a probe timeout in one address family no longer fails the other family's main query with SERVFAIL; `ipv4only.arpa.` AAAA queries no longer return an empty answer, so NAT64 prefix discovery works; DNS64 `/56` prefix synthesis no longer produces wrong addresses; multiple `address` rules for one name are all applied instead of only the last; MAC whitelist clients are no longer rejected wholesale when access control is enabled; multiple `-ipset` / `-nftset` entries on one line are all applied; nested `conf-file` includes resolve wildcards against the file being loaded and no longer degrade to a bare filename lookup; `bind-cert-file` / `bind-cert-key-file` relative paths are resolved against the configuration file's directory; configuring only a certificate or only a key no longer silently replaces your certificate with a self-signed one; domain-set files accept tab separators and report unparseable lines; cache refresh no longer resets the hit counter, so frequently used names still reach the prefetch threshold; a name with no records now returns NOERROR instead of SERVFAIL, so the synthesized SOA survives.
+This release fixes **123 issues** users can actually hit, across resolution correctness, features, performance, service stability, security hardening and configuration behaviour. Most only surfaced under specific conditions, but each could produce a wrong result or a service failure. **Read "Upgrade notes" before upgrading: the service name changed, so you must remove the old service and reinstall.**
 
-**Stability** — DoQ connections are no longer dropped after 32 queries (substream quota is returned when a substream ends); DoH and plain HTTP listeners gained header-read and idle timeouts, so slow clients can no longer hold connection quota indefinitely; QUIC listeners no longer keep a CPU core busy after the endpoint closes; the concurrency-limit check and increment now happen as one operation, so `max-query-limit` is no longer briefly exceeded; ipset batch writes survive a failed flag read; netlink no longer loops forever when the connection closes; the DHCP receive buffer grew from 1024 to 4096 bytes so full-option replies are not truncated; UDP upstreams behind an HTTP proxy fall back to TCP instead of failing the whole query; a malformed `log-filter` no longer aborts startup; SOCKS5 `0.0.0.0:0` relay addresses are handled; `max-reply-ip-num` outside 1–16 is capped with a warning; `bind-cert-validity-days` no longer produces expired certificates on huge values; the advertised HTTP/3 port matches the client's address family; inverted TTL min/max no longer crashes; AES-128-CBC private keys decrypt correctly; DoQ certificate pre-generation is no longer skipped when dropping privileges; upstream errors are no longer discarded when concurrent queries are merged; the HTTP/3 listener no longer blocks on a slow handshake; a missing mDNS default port no longer crashes; ICMPv4 error replies no longer drop packets carrying IP options; ICMPv6 error replies no longer drop packets with extension headers; IPv6 mDNS multicast no longer panics when no interface is bound; concurrent sends after stream close no longer panic; one malformed DHCP option no longer discards the valid options that follow; `force-no-CNAME` no longer silently fails at listener and rule-group level.
+### Resolution correctness
 
-**Security** — the `/tmp` lock file can no longer be exploited through a link planted in advance; private keys are created with restrictive permissions from the start instead of being written world-readable and tightened afterwards; failing to drop privileges now exits instead of continuing as root; management-interface token checks survive an internal error; the failed-passphrase counter no longer clears itself when full; DoH3 and DoH(HTTP/2) upstream response bodies are capped at 64 KB; the DoH `?dns=` parameter has a length limit matching the 64 KB POST limit; DNS messages no longer pre-allocate memory from untrusted header counts; the config-write API no longer truncates unparseable lines; the Windows ARP receive buffer no longer overflows; passphrase comparison no longer takes a length-dependent amount of time that could be used to guess it; DHCP and DHCPv6 parsers now check lengths before use, so malformed packets are rejected instead of crashing.
+- **Upstreams and queries**: queries carry EDNS by default (4096-byte payloads; previously only with a client subnet); IPv6 literal upstreams connect again (the handshake name carried brackets and the Host header doubled them); bootstrap cache hits again (the write and query keys disagreed); mDNS no longer adds an unreachable IPv6 multicast upstream; `-whitelist-ip` accepts only listed addresses; `-no-rule-nameserver` keeps the normal upstream chain.
+- **Rules that never took effect**: `domain-rules -cname` never mounted its middleware; `-no-cache` read a stale snapshot; IP-type and MAC-type client rules missed every match on a dual-stack listener; wildcard parent-domain inheritance was broken and queries with uppercase letters did not match.
+- **Options and local answers**: `ech` in HTTPS records is Base64-decoded; `force-qtype-SOA` accepts multiple types, ranges and `-`; `dualstack-ip-selection -d no` really disables the race; the `ipv4only.arpa` shortcut no longer bypasses `force-AAAA-SOA`; hosts, `srv-record`/`https-record` and `whoami.` answers no longer hard-code a TTL of 86400.
+- **Names and types**: forms like `a.com,b.com` kept only the part before the comma; `\DDD` decimal escapes could not express bytes 0–32 or 127–255; a lone trailing backslash was dropped silently; an empty `?name=` on the DoH endpoint was accepted; the `IXFR`/`OPT`/`ZERO` type aliases were missing; a bare `in-addr.arpa.` was treated as a private address.
+- **System DNS**: one unknown line in `resolv.conf` or one bad entry in the Windows search list no longer fails the whole file.
+- **Message parsing**: the whole input must be consumed (trailing bytes were silently accepted); malformed messages produce a proper FORMERR; a question count other than one no longer degrades into a root query; rollback leaves no stale bytes; the DoQ server validates and sets `Message ID = 0`.
+- **Record formats**: SVCB/HTTPS reject trailing bytes, empty `alpn` ids and empty hint lists, validate `port` length and `mandatory` key order, fix the `no-default-alpn` message, print unknown keys as `keyNNNNN` that parse back, and drop trailing commas with proper escaping; CAA tag bounds match on write and read with escaped quotes and backslashes; reserved CERT algorithms, ECS trailing bytes, oversized EDNS option lengths, OPT equality and CSYNC flag bits are fixed.
+- **DHCP and ICMP**: v6 fixed-size options consume their length, v4/v6 decoding no longer swallows errors and returns half a list, UserClass/VendorClass lengths are total bytes, option 37 is no longer decoded as 23, malformed options no longer panic in debug builds, relay sub-options and option 121 degrade to unknown; ICMPv4/v6 error-reply Echo offsets are corrected, duplicate addresses are de-duplicated, cancelled probes leave no waiter and network errors clean up.
+- **Also**: the hosts empty-file guard, lease timestamps that fail to parse (line dropped with a count warning), the dnsmasq synthetic SOA owner name, the ipset/nftset expiry fallback now includes the per-domain rule TTL, and `ip-set` no longer depends on being written after `proxy-server`.
 
-**Configuration behaviour** — misspelled rule-group names now warn instead of failing silently; the listener `enabled` field actually takes effect; the audit log no longer requires `audit-num > 0` to be enabled; seven documented defaults were corrected and stale failover descriptions removed.
+### Features
 
-**Upgrade notes** — (1) rules set on a parent domain now apply to its subdomains; check any rules written on a parent domain if you relied on the old behaviour. (2) Configuring only a certificate or only a key now fails at startup with a clear error; supply both, or set `bind-cert-generate yes` explicitly.
+- **Configuration and files**: `ca-file` no longer overwrites a configured `ca-path`; `bind-quic` relative certificate paths resolve against the configuration directory; `dnsmasq-lease-file` mounts even if the file is absent at startup and picks it up when it appears; an `ip-set` line with trailing garbage is skipped with a warning; the misleading "missing group-end" warning is gone; `hosts-file` no longer eats a Windows trailing comment or turns a relative path into a root path under `-c`.
+- **Management API and DoH**: removing `api-token` revokes the old token immediately (and a reload checks exposure); `/api/docs` and `/api/openapi.json` open directly; `POST /dns-query` returns DNS binary even without `Accept`; `/api/addresses` recognises uppercase `ADDRESS` and no longer stops at the first unknown line; path redaction (the Windows `\\?\` prefix), the "loaded at" field, `?dns=` decoding and the 413 over-limit response are fixed.
+- **Service install and startup**: Homebrew no longer uninstalls itself first; macOS first install loads the service; Debian's `update-rc.d` uses the right script name; the generic sysvinit script gains enable/disable; `service uninstall` no longer deletes the binary; `bind-cert-generate yes` runs before dropping privileges; the compatibility-mode daemon warning is visible; global options before the `resolve` subcommand are accepted; `resolve -s <invalid>` reports an error.
+- **Config parsing**: duplicate `cname` rules let the last one win; `system`/`dhcp` keywords are case-insensitive; config file lookup order is deterministic (same-name files used to be picked arbitrarily); proxy credential checks match the parser; defining a rule group twice now fails with an error.
+
+### Performance
+
+- **Less wasted work**: the speed-test concurrency limit is no longer counted twice (it was double the configured value); connecting no longer blocks concurrent queries to the same upstream (the lock was held across the TCP+TLS handshake, up to 5 s); rejected sources leave no permanent counter entry; DoQ substream debug logs omit the query name.
+- **Timeouts and state**: DoH2/DoH3/DoQ client queries have a timeout; a disconnected channel is not reported as "busy" and retried forever; a failed connection records its state and drops the stale client; "fastest response" no longer accepts a truncated reply.
+- **Persistence and limits**: the cache file's entry count matches what was written; `max-connections` changes take effect on reload (the global was initialised once, so removed listeners kept their limit); HTTP/3 shutdown waits for connections and in-flight requests.
+
+### Stability
+
+- **Certificates and privileges**: the server certificate no longer exceeds the root CA's 10-year ceiling; `bind-cert-validity-days 0` falls back to 390 days with a warning; a failed privilege drop no longer skips PID-file cleanup and log flushing.
+- **Shutdown**: a race between the shutdown check and the wait no longer drops the signal now and then.
+- **Cache and audit**: the DNS64 AAAA-suppression flag is persisted with the cache; up to nine buffered audit records are no longer lost when the channel closes.
+- **macOS DoQ/DoH3 sockets** are set up correctly (the old form could fail with EISCONN); "logging to the console only" is now true when the log file cannot be opened.
+
+### Security
+
+- Dropping privileges on Linux clears supplementary groups.
+- Reading the PID file no longer follows symlinks and is length-bounded.
+
+### Configuration behaviour
+
+- `log-level` is honoured as written (the startup default used to override it, leaving at least info).
+- `resolv-hostname` defaults to on (it used to be derived from whether `hosts-file` was set), so the system hosts file is read.
+- `log-console` defaults to off (it used to be on, so logs no longer go to the console).
+- `cache-checkpoint-time 0` disables periodic writes (it used to write every second).
+- `serve-expired-ttl 0` disables the override (it used to clear expired records immediately).
+- Without `cache-file`, the cache file is now `smartdns.cache` next to the program (previously the system temp directory); the old cache file is not read.
+- Local answer TTLs follow `local-ttl`/`rr-ttl-reply-max` (hosts, `srv-record` and `whoami.` used to be fixed at 86400).
+
+### Upgrade notes
+
+1. **Remove the old service, then install again with the new build.** 
+2. **Check your configuration first — these two forms now fail at startup** (they were silently tolerated before):
+   - the same rule group defined twice (duplicate `group-begin ... group-end`);
+   - `-whitelist-ip` and `-blacklist-ip` on the same upstream or rule.
