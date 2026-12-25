@@ -1,6 +1,6 @@
 ### 概述
 
-本次更新修复 **123 个问题**，覆盖解析正确性、功能、性能、服务稳定性、安全加固与配置行为。多数问题只在特定条件下出现，但一旦出现会导致解析结果错误或服务异常。**升级前请先看「升级须知」：服务名已变更，需要先卸载旧服务再重装。**
+本次更新修复 **124 个问题**，覆盖解析正确性、功能、性能、服务稳定性、安全加固与配置行为。多数问题只在特定条件下出现，但一旦出现会导致解析结果错误或服务异常。**升级前请先看「升级须知」：服务名已变更，需要先卸载旧服务再重装。**
 
 ### 解析正确性
 
@@ -26,6 +26,7 @@
 - **不再做无用功**：测速并发上限不再按两份计数（实际曾是配值的两倍）；上游建连不再阻塞同一上游的并发查询（此前握锁做 TCP+TLS 握手，最长 5 秒）；被拒绝的来源不再留下永久计数条目；DoQ 子流的 debug 日志不再包含查询域名。
 - **超时与状态**：DoH2/DoH3/DoQ 客户端查询有了超时；通道已断开不再被当「繁忙」反复重试；建连失败会记下状态并清掉旧连接；「最快应答」不再接受截断包抢先返回。
 - **落盘与限额**：缓存落盘的文件头条目数与实际写入数一致（单条写失败不再被静默跳过）；`max-connections` 一类限额热重载生效（此前只初始化一次，移除监听后旧限额还在）；HTTP/3 关停会等待已建立的连接与在途请求。
+- **网络波动后不再长期占用 CPU**：通往 HTTP/3 上游的连接建立失败时，此前会留下一条用不了的通道并一直空转——每条约占 0.4 个 CPU 核心，越积越多，表现为服务跑上几天后 CPU 长期停在 20%–30%、重启才回落。现在这种失败直接判为建连失败，交给原有的换路重试处理，不再留下空转的通道。
 
 ### 服务稳定性
 
@@ -62,7 +63,7 @@
 
 ### Overview
 
-This release fixes **123 issues** users can actually hit, across resolution correctness, features, performance, service stability, security hardening and configuration behaviour. Most only surfaced under specific conditions, but each could produce a wrong result or a service failure. **Read "Upgrade notes" before upgrading: the service name changed, so you must remove the old service and reinstall.**
+This release fixes **124 issues** users can actually hit, across resolution correctness, features, performance, service stability, security hardening and configuration behaviour. Most only surfaced under specific conditions, but each could produce a wrong result or a service failure. **Read "Upgrade notes" before upgrading: the service name changed, so you must remove the old service and reinstall.**
 
 ### Resolution correctness
 
@@ -88,6 +89,7 @@ This release fixes **123 issues** users can actually hit, across resolution corr
 - **Less wasted work**: the speed-test concurrency limit is no longer counted twice (it was double the configured value); connecting no longer blocks concurrent queries to the same upstream (the lock was held across the TCP+TLS handshake, up to 5 s); rejected sources leave no permanent counter entry; DoQ substream debug logs omit the query name.
 - **Timeouts and state**: DoH2/DoH3/DoQ client queries have a timeout; a disconnected channel is not reported as "busy" and retried forever; a failed connection records its state and drops the stale client; "fastest response" no longer accepts a truncated reply.
 - **Persistence and limits**: the cache file's entry count matches what was written; `max-connections` changes take effect on reload (the global was initialised once, so removed listeners kept their limit); HTTP/3 shutdown waits for connections and in-flight requests.
+- **No more CPU burn after a network blip**: when connecting to an HTTP/3 upstream failed, a unusable channel was left behind and kept spinning — about 0.4 of a CPU core each, piling up, which is why the service sat at 20–30% CPU after a few days and dropped back only after a restart. Such a failure is now reported as a failed connection and handled by the existing retry/fallback path, leaving nothing spinning behind.
 
 ### Stability
 
