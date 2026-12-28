@@ -352,6 +352,64 @@ pub fn generate_self_signed_chain(
     Ok(())
 }
 
+/// 汇总自动生成证书所用的 SAN 输入，返回 `(全局 server-name, 追加 SAN 串)`。
+///
+/// 追加 SAN 串保留用户原有的 `bind-cert-san` 条目，并追加上所有加密监听
+/// （TLS/HTTPS/H3/QUIC）各自的 `-server-name`。监听名按与全局 `server-name`
+/// 相同的规则处理：去尾部根点（`trim_end_matches('.')`）、忽略空串；重复项由
+/// `collect_san` 合并，避免重复写入 SAN。
+///
+/// 降权前的 `ensure_cert_for_binds` 与监听侧的 `create_cert_resolver` 共用本函数，
+/// 保证两条生成路径给出完全一致的 SAN。
+pub fn certificate_san_inputs(
+    cfg: &crate::dns_conf::RuntimeConfig,
+) -> (Option<String>, Option<String>) {
+    let global_server_name = {
+        let name = cfg.server_name().to_string();
+        let name = name.trim_end_matches('.');
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    };
+
+    // `bind-cert-san` 保持原有条目与顺序不变（只增不减）；
+    // 各加密监听行上的 `-server-name` 作为额外条目追加到末尾。
+    let mut append_san = cfg.bind_cert_san.clone();
+    let mut listener_names: Vec<String> = Vec::new();
+    for bind in cfg.binds() {
+        let ssl = match bind {
+            crate::config::BindAddrConfig::Tls(x) => &x.ssl_config,
+            crate::config::BindAddrConfig::Https(x) => &x.ssl_config,
+            crate::config::BindAddrConfig::H3(x) => &x.ssl_config,
+            crate::config::BindAddrConfig::Quic(x) => &x.ssl_config,
+            _ => continue,
+        };
+        let Some(name) = ssl.server_name.as_deref() else {
+            continue;
+        };
+        let name = name.trim_end_matches('.');
+        if name.is_empty()
+            || listener_names
+                .iter()
+                .any(|existing| existing.as_str() == name)
+        {
+            continue;
+        }
+        listener_names.push(name.to_string());
+    }
+    append_san.extend(listener_names);
+
+    let append_san = if append_san.is_empty() {
+        None
+    } else {
+        Some(append_san.join(","))
+    };
+
+    (global_server_name, append_san)
+}
+
 /// 🔐 P2-1：启动早期（降权之前）检查并生成自签证书。
 ///
 /// 为什么必须在降权前：程序启动后会把运行身份切到 nobody（`user nobody` 配置或默认），
@@ -413,19 +471,10 @@ pub fn ensure_cert_for_binds(
         return;
     }
 
-    let server_name = {
-        let n = cfg.server_name();
-        let s = n.to_string();
-        let s = s.trim_end_matches('.').to_string();
-        if s.is_empty() { None } else { Some(s) }
-    };
+    // 两条生成路径共用：全局 server-name + 所有加密监听的 -server-name。
+    let (server_name, append_san) = certificate_san_inputs(cfg);
 
     let validity_days = Some(effective_server_validity_days(cfg.bind_cert_validity_days));
-    let append_san = if cfg.bind_cert_san.is_empty() {
-        None
-    } else {
-        Some(cfg.bind_cert_san.join(","))
-    };
     let root_key = cfg.bind_cert_root_key_file.as_deref();
     if let Err(err) = generate_self_signed_chain(
         &cert_path,
@@ -606,6 +655,118 @@ mod ensure_cert_tests {
             !dir.join("smartdns-cert.pem").exists() && !dir.join("smartdns-key.pem").exists(),
             "配齐证书路径且未写 bind-cert-generate 时，auto 语义不得自动生成证书"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 从 PEM 中取出第一张证书（服务器证书）的 SAN 扩展值（DER）。
+    fn san_extension_der(cert_pem: &str) -> Vec<u8> {
+        let mut reader = cert_pem.as_bytes();
+        let certs = rustls_pemfile::certs(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("证书文件必须是合法 PEM");
+        let der: &[u8] = certs.first().expect("证书文件必须包含服务器证书").as_ref();
+
+        // subjectAltName 扩展 OID：2.5.29.17
+        const SAN_OID: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+        let oid_pos = der
+            .windows(SAN_OID.len())
+            .position(|window| window == SAN_OID)
+            .expect("服务器证书必须包含 SAN 扩展");
+
+        let mut rest = &der[oid_pos + SAN_OID.len()..];
+        // critical 缺省为 false（不编码）；若存在则跳过 BOOLEAN TLV。
+        if rest.first() == Some(&0x01) {
+            rest = &rest[3..];
+        }
+        assert_eq!(rest.first(), Some(&0x04), "SAN 扩展值应为 OCTET STRING");
+        let len_byte = *rest.get(1).expect("SAN 扩展值必须带 DER 长度");
+        let (header_len, value_len) = if len_byte & 0x80 == 0 {
+            (2usize, usize::from(len_byte))
+        } else {
+            let count = usize::from(len_byte & 0x7f);
+            let mut value_len = 0usize;
+            for byte in &rest[2..2 + count] {
+                value_len = (value_len << 8) | usize::from(*byte);
+            }
+            (2 + count, value_len)
+        };
+        rest[header_len..header_len + value_len].to_vec()
+    }
+
+    /// 断言 SAN 扩展的 GeneralNames 中含指定 dNSName（`[2] IA5String`）。
+    fn san_contains_dns_name(san_der: &[u8], name: &str) -> bool {
+        let len = u8::try_from(name.len()).expect("测试域名长度应适合单字节 DER 长度");
+        let mut needle = vec![0x82, len];
+        needle.extend_from_slice(name.as_bytes());
+        san_der.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// 两个不同加密监听各自配置的 `-server-name` 都必须进入共享自签证书的 SAN。
+    #[test]
+    fn ensure_cert_for_binds_puts_every_listener_server_name_in_cert_san() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartdns-cert-listener-names-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                // 两个监听须用不同 sock_addr：配置构建阶段按地址去重 TCP 类监听，
+                // 同为 127.0.0.1:0 时先写的 bind-tls 会被移除。
+                "bind-tls 127.0.0.1:853 -server-name tls.example.com\n",
+                "bind-https 127.0.0.1:8443 -server-name doh.example.com\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::dns_conf::RuntimeConfig::load(Some(dir.clone()), Some(&conf));
+        ensure_cert_for_binds(&cfg, None, None);
+
+        let pem = std::fs::read_to_string(dir.join("smartdns-cert.pem"))
+            .expect("ensure_cert_for_binds 应生成 smartdns-cert.pem");
+        let san = san_extension_der(&pem);
+        assert!(
+            san_contains_dns_name(&san, "tls.example.com"),
+            "SAN 中缺少 bind-tls 行的 -server-name"
+        );
+        assert!(
+            san_contains_dns_name(&san, "doh.example.com"),
+            "SAN 中缺少 bind-https 行的 -server-name"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 全局 `server-name` 继续保留；监听名去尾部根点并追加到原 `bind-cert-san` 之后。
+    #[test]
+    fn certificate_san_inputs_keeps_global_name_and_normalizes_listener_names() {
+        let dir =
+            std::env::temp_dir().join(format!("smartdns-cert-san-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("smartdns.conf");
+        std::fs::write(
+            &conf,
+            concat!(
+                "server-name global.example.com\n",
+                "bind-cert-san custom.example.com\n",
+                "bind-tls 127.0.0.1:853 -server-name tls.example.com.\n",
+                "bind-https 127.0.0.1:8443 -server-name doh.example.com\n",
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::dns_conf::RuntimeConfig::load(Some(dir.clone()), Some(&conf));
+        let (global_server_name, append_san) = certificate_san_inputs(&cfg);
+        assert_eq!(global_server_name.as_deref(), Some("global.example.com"));
+        assert_eq!(
+            append_san.as_deref(),
+            Some("custom.example.com,tls.example.com,doh.example.com")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

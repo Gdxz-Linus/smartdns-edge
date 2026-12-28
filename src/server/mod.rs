@@ -225,13 +225,9 @@ pub fn serve(
     // 🔐 P2-1：私钥口令（全局配置 bind-cert-key-pass；对齐 C 版：全局一个，作用于全部监听）
     let key_passphrase = cfg.bind_cert_key_pass();
 
-    // 🔐 P2-1：server_name 用于证书 SAN（去掉尾部根点）
-    let server_name_san = {
-        let n = cfg.server_name();
-        let s = n.to_string();
-        let s = s.trim_end_matches('.').to_string();
-        if s.is_empty() { None } else { Some(s) }
-    };
+    // 🔐 P2-1：证书 SAN 输入（全局 server-name + 所有加密监听的 -server-name）。
+    // 与降权前 `ensure_cert_for_binds` 共用同一收集函数，保证两条生成路径一致。
+    let (server_name_san, cert_append_san) = crate::cert_gen::certificate_san_inputs(cfg);
 
     // 🔐 P2-1：自动生成证书的默认落盘目录（配置文件所在目录；无则当前目录）
     let cert_dir = cfg
@@ -239,7 +235,6 @@ pub fn serve(
         .map(|d| d.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let cert_root_key_path = cfg.bind_cert_root_key_file.as_deref();
-    let cert_append_san = cfg.bind_cert_san.join(",");
     let cert_validity_days = cfg
         .bind_cert_validity_days
         .map(crate::cert_gen::validity_days_to_i64);
@@ -306,7 +301,7 @@ pub fn serve(
                 server_name_san.as_deref(),
                 &cert_dir,
                 cert_root_key_path,
-                Some(cert_append_san.as_str()),
+                cert_append_san.as_deref(),
                 cert_validity_days,
                 LISTENER_TYPE,
             )?;
@@ -361,7 +356,7 @@ pub fn serve(
                 server_name_san.as_deref(),
                 &cert_dir,
                 cert_root_key_path,
-                Some(cert_append_san.as_str()),
+                cert_append_san.as_deref(),
                 cert_validity_days,
                 LISTENER_TYPE,
             )?;
@@ -413,7 +408,7 @@ pub fn serve(
                 server_name_san.as_deref(),
                 &cert_dir,
                 cert_root_key_path,
-                Some(cert_append_san.as_str()),
+                cert_append_san.as_deref(),
                 cert_validity_days,
                 LISTENER_TYPE,
             )?;
@@ -448,7 +443,7 @@ pub fn serve(
                 server_name_san.as_deref(),
                 &cert_dir,
                 cert_root_key_path,
-                Some(cert_append_san.as_str()),
+                cert_append_san.as_deref(),
                 cert_validity_days,
                 LISTENER_TYPE,
             )?;
